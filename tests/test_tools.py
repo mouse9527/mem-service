@@ -63,6 +63,12 @@ def test_add_update_history(stack):
     assert names.count("added") >= 2 and "status_changed" in names
 
 
+def test_tool_writes_are_delivered_inline_despite_busy_workers(stack):
+    # the background workers poll every second; a tool write must still be delivered by the call itself
+    states = [stack.tool("memory_add", text="并发认领测试 %d" % i)["state"] for i in range(15)]
+    assert states == ["done"] * 15, states
+
+
 def test_update_other_scope_is_hidden(stack):
     r = stack.tool("memory_add", text="只属于 subject-a 的记忆")
     st, res = stack.call("POST", "/v1/tools/memory_update", {"consumer": "tester", "subject": "subject-b", "id": r["id"],
