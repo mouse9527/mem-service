@@ -4,7 +4,18 @@ import asyncio
 import json
 
 from mcp import ClientSession
-from mcp.client.streamable_http import streamablehttp_client
+
+try:  # mcp 1.x name (deprecated in later releases)
+    from mcp.client.streamable_http import streamablehttp_client as _client
+
+    def open_client(url, headers):
+        return _client(url, headers=headers)
+except ImportError:  # pragma: no cover
+    import httpx
+    from mcp.client.streamable_http import streamable_http_client as _client2
+
+    def open_client(url, headers):
+        return _client2(url, http_client=httpx.AsyncClient(headers=headers))
 
 from conftest import CALLER, SCOPE
 
@@ -16,7 +27,8 @@ def run(coro):
 
 
 async def _session(url, headers, fn):
-    async with streamablehttp_client(url + "/mcp", headers=headers) as (read, write, _):
+    async with open_client(url + "/mcp", headers) as streams:
+        read, write = streams[0], streams[1]
         async with ClientSession(read, write) as session:
             init = await session.initialize()
             return await fn(session, init)
