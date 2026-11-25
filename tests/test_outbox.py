@@ -88,6 +88,7 @@ def test_second_update_of_same_memory_is_a_conflict(stack):
     u1 = stack.tool("memory_update", id=base["id"], new_text="他调去南京工作了", reason="changed")
     u2 = stack.tool("memory_update", id=base["id"], new_text="他其实一直在宁波工作", reason="mistaken")
     assert u1["state"] == "pending" and u2["state"] == "queued", (u1, u2)
+    assert stack.outbox(u2["outbox_id"])["status"] == "pending"
     stack.fake.set_fault("pass")
     stack.wait_outbox(u1["outbox_id"], "done", timeout=30)
     c = stack.wait_outbox(u2["outbox_id"], "conflict", timeout=30)

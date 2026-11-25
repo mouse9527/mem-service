@@ -31,13 +31,16 @@ class Conflict(Exception):
 
 
 # ------------------------------------------------------------------------------------------------------------- outbox
-def enqueue(kind, consumer, subject, payload, c=None):
+def enqueue(kind, consumer, subject, payload, c=None, hold_s=0):
+    """hold_s > 0: the background workers leave the row alone for that long, so the tool call that enqueued it gets
+    the first (synchronous) delivery attempt; if that call dies, the workers pick the row up after hold_s."""
     oid = uuid.uuid4()
     own = c is None
     c = c or conn()
     try:
-        c.execute("INSERT INTO outbox (id, kind, consumer, subject, payload) VALUES (%s,%s,%s,%s,%s)",
-                  (oid, kind, consumer, subject, Jsonb(payload)))
+        c.execute("INSERT INTO outbox (id, kind, consumer, subject, payload, next_at) "
+                  "VALUES (%s,%s,%s,%s,%s, now() + make_interval(secs => %s))",
+                  (oid, kind, consumer, subject, Jsonb(payload), hold_s))
     finally:
         if own:
             c.close()
@@ -50,7 +53,7 @@ UPDATE outbox SET lease_until = now() + make_interval(secs => %(lease)s), lease_
                   attempts = attempts + 1
 WHERE id = (
   SELECT o.id FROM outbox o
-  WHERE o.status = 'pending' AND o.next_at <= now() AND (o.lease_until IS NULL OR o.lease_until < now())
+  WHERE o.status = 'pending' {due} AND (o.lease_until IS NULL OR o.lease_until < now())
     {only}
     AND NOT EXISTS (SELECT 1 FROM outbox p WHERE p.status = 'pending' AND p.consumer = o.consumer
                     AND p.subject = o.subject AND p.created_at < o.created_at)
@@ -60,7 +63,8 @@ RETURNING *
 
 
 def claim(c, only_id=None):
-    sql = CLAIM_SQL.format(only="AND o.id = %(oid)s" if only_id else "")
+    # the inline attempt of a tool call ignores next_at (the row is held back from the workers for it)
+    sql = CLAIM_SQL.format(only="AND o.id = %(oid)s" if only_id else "", due="" if only_id else "AND o.next_at <= now()")
     return c.execute(sql, {"lease": C.LEASE_S, "owner": OWNER, "oid": only_id}).fetchone()
 
 
@@ -211,6 +215,9 @@ def try_inline(oid):
     with conn() as c:
         row = claim(c, only_id=oid)
         if not row:
+            # behind earlier writes of the same subject: hand it to the workers right away (they keep the order)
+            c.execute("UPDATE outbox SET next_at = now() WHERE id = %s AND status = 'pending' AND lease_until IS NULL",
+                      (oid,))
             return "queued", None
         return process(c, row)
 
@@ -442,7 +449,7 @@ def tool_add(consumer, subject, a, writer):
     payload = {"text": a["text"], "aspect": a.get("aspect"), "expires_on": a.get("expires_on"),
                "writer": writer, "source": a.get("source"), "raw_ref": a.get("raw_ref"),
                "occurred_at": a.get("occurred_at") or iso(now())}
-    oid = enqueue("add", consumer, subject, payload)
+    oid = enqueue("add", consumer, subject, payload, hold_s=C.INLINE_HOLD_S)
     st, info = try_inline(oid)
     return _write_result(oid, st, info, lambda i: {"id": (i.get("memory_ids") or [None])[0]})
 
@@ -463,7 +470,7 @@ def tool_update(consumer, subject, a, writer):
     payload = {"old_id": a["id"], "new_text": a["new_text"], "reason": a["reason"],
                "writer": writer, "source": a.get("source"), "raw_ref": a.get("raw_ref"),
                "aspect": a.get("aspect") or pl.get("aspect"), "occurred_at": a.get("occurred_at") or iso(now())}
-    oid = enqueue("update", consumer, subject, payload)
+    oid = enqueue("update", consumer, subject, payload, hold_s=C.INLINE_HOLD_S)
     st, info = try_inline(oid)
     return _write_result(oid, st, info, lambda i: {"new_id": i.get("new_id"), "old_status": i.get("old_marked")})
 

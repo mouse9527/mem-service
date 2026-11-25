@@ -42,6 +42,8 @@ GW_DB = os.environ.get("GW_DB", "mem_gw")
 LISTEN_PORT = _int("GW_PORT", 8080)
 WORKERS = _int("GW_WORKERS", 4)
 LEASE_S = _int("GW_LEASE_S", 120)
+# a tool write is held back from the background workers this long, so the calling tool delivers it itself
+INLINE_HOLD_S = _int("GW_INLINE_HOLD_S", 30)
 
 # retries: the backoff list, then the last value repeated, until the retry window (since enqueue) is used up
 BACKOFF = [int(x) for x in os.environ.get("GW_BACKOFF", "10,30,60,120,300,600,1800,3600").split(",")]
