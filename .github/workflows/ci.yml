@@ -1,0 +1,171 @@
+# Tests mem-gw against PostgreSQL + a fake Mem0, then builds both images, audits their content and pushes them to ghcr.
+# - every branch push builds and pushes immutable tags only (sha-<short>; mem0-server also up-f93aba4-sha-<short>);
+#   no latest. The cluster pulls through Nexus by digest.
+# - third-party actions are pinned to commit SHAs
+name: ci
+
+on:
+  push:
+    paths-ignore:
+      - "**.md"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      PGHOST: 127.0.0.1
+      PGPORT: "5432"
+      PGUSER: postgres
+      PGPASSWORD: postgres
+      GW_TEST_LOGS: ${{ github.workspace }}/test-logs
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+      - name: install
+        run: |
+          test -f tests/requirements.lock || { echo "run the lock workflow and commit requirements.lock first"; exit 1; }
+          python -m pip install --quiet --require-hashes -r tests/requirements.lock
+      - name: compile
+        run: python -m compileall -q mem-gw/mem_gw
+      - name: pytest
+        run: |
+          mkdir -p "$GW_TEST_LOGS"
+          cd tests && python -m pytest -q -p no:cacheprovider -x --durations=10
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: test-logs
+          path: test-logs/
+          retention-days: 7
+
+  image:
+    needs: test
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: mem0-server
+            context: mem0-server
+            upstream: f93aba4
+          - name: mem-gw
+            context: mem-gw
+            upstream: ""
+    env:
+      IMAGE: ghcr.io/mouse9527/${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: tags
+        id: meta
+        run: |
+          short="${GITHUB_SHA::7}"
+          tags="${IMAGE}:sha-${short}"
+          if [ -n "${{ matrix.upstream }}" ]; then tags="${tags},${IMAGE}:up-${{ matrix.upstream }}-sha-${short}"; fi
+          echo "tags=${tags}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ matrix.context }}
+          platforms: linux/amd64
+          pull: true
+          load: true
+          tags: ${{ matrix.name }}:audit
+          cache-from: type=gha,scope=${{ matrix.name }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.name }}
+
+      - name: smoke
+        run: |
+          set -eu
+          if [ "${{ matrix.name }}" = mem-gw ]; then
+            docker run --rm --entrypoint python mem-gw:audit -c "import mem_gw.server, mem_gw.export; print('mem-gw import ok')"
+          else
+            docker run --rm --entrypoint python mem0-server:audit -c \
+              "import mem0, fastapi, alembic, psycopg; import importlib.metadata as m; print('mem0ai', m.version('mem0ai')); print(open('/app/MEM0_COMMIT').read())"
+          fi
+          user=$(docker inspect ${{ matrix.name }}:audit --format '{{.Config.User}}')
+          echo "user=${user}"; test "${user}" = 10001
+
+      # no credentials / keys / .git in the image: export the filesystem, list it, scan it; keep the result as an artifact
+      - name: audit image content
+        run: |
+          set -euo pipefail
+          mkdir -p audit rootfs
+          docker history --no-trunc --format '{{.CreatedBy}}' ${{ matrix.name }}:audit > audit/history.txt
+          docker inspect ${{ matrix.name }}:audit --format '{{json .Config.Env}}' > audit/env.json
+          cid=$(docker create ${{ matrix.name }}:audit)
+          docker export "$cid" | tar -x -C rootfs
+          docker rm "$cid" >/dev/null
+          (cd rootfs && find . -xdev -type f | sort) > audit/files.txt
+          wc -l < audit/files.txt
+          (cd rootfs && find . -xdev \( -name '.git' -o -name '.env' -o -name '*.key' -o -name 'id_rsa*' -o -name '.netrc' -o -name '.git-credentials' -o -name 'history.db' \) -print) > audit/forbidden-files.txt
+          KEYRE='-----BEGIN [A-Z ]*PRIVATE KEY-----\r?\n[A-Za-z0-9+/=]{40,}\r?\n'
+          (cd rootfs && for d in ./app ./root ./tmp ./home; do [ -e "$d" ] && echo "$d"; done \
+            | xargs -r grep -rlIPz -e "$KEYRE" 2>/dev/null | tr '\0' '\n' || true) >> audit/forbidden-files.txt
+          grep -inE 'password|secret|token|api_key' audit/history.txt audit/env.json > audit/suspicious-config.txt || true
+          (cd rootfs/app && find . -type f -name '*.py' | sort | xargs sha256sum) > audit/app-files.txt
+          echo "--- forbidden:"; cat audit/forbidden-files.txt
+          echo "--- suspicious config:"; cat audit/suspicious-config.txt
+          test ! -s audit/forbidden-files.txt
+          test ! -s audit/suspicious-config.txt
+          echo "audit ok"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: ${{ matrix.name }}-image-audit
+          path: audit/
+          retention-days: 90
+
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        id: push
+        with:
+          context: ${{ matrix.context }}
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          tags: ${{ steps.meta.outputs.tags }}
+          cache-from: type=gha,scope=${{ matrix.name }}
+
+      - name: summary
+        run: |
+          echo "### ${{ matrix.name }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "tags: ${{ steps.meta.outputs.tags }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "digest: ${{ steps.push.outputs.digest }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "${{ matrix.name }} digest ${{ steps.push.outputs.digest }}"
