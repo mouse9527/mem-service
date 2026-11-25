@@ -1,0 +1,35 @@
+# Regenerates the hash-locked dependency files (requirements.lock) on linux/amd64 + Python 3.12, the image platform.
+# Output is an artifact; commit it in a PR (the image build installs with --require-hashes).
+name: lock
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lock:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    container: python:3.12-slim
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: pip-compile
+        run: |
+          set -eu
+          python -m pip install --quiet pip-tools==7.4.1
+          for d in mem0-server mem-gw tests; do
+            (cd "$d" && pip-compile --quiet --generate-hashes --allow-unsafe --strip-extras --no-emit-index-url \
+               --output-file requirements.lock requirements.in)
+            echo "$d: $(grep -c '==' "$d/requirements.lock") pinned"
+          done
+          mkdir -p out/mem0-server out/mem-gw out/tests
+          for d in mem0-server mem-gw tests; do cp "$d/requirements.lock" "out/$d/"; done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: requirements-lock
+          path: out/
+          retention-days: 7
