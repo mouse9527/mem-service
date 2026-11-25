@@ -1,0 +1,537 @@
+# -*- coding: utf-8 -*-
+"""Outbox, delivery to Mem0, the three memory tools, system ingest and housekeeping.
+
+Data contract on every memory written through mem-gw (Mem0 metadata):
+  status active|superseded|retracted, valid_from(_ts), valid_to(_ts) once no longer valid, created_at = conversation time,
+  writer, source, raw_ref, outbox_id, attempt, write_kind, optional aspect / supersedes / superseded_by / status_reason.
+Old memories are never rewritten or deleted by memory_update: only their metadata changes.
+Scope: consumer -> Mem0 agent_id, subject -> Mem0 user_id.
+"""
+import datetime as dt
+import os
+import socket
+import threading
+import time
+import traceback
+import uuid
+
+from psycopg.types.json import Jsonb
+
+from . import config as C
+from .metrics import METRICS
+from .store import (M0Error, M0Rejected, conn, event, iso, log, m0, m0_get, m0_rows, now, parse_ts,
+                    rows_for_outbox)
+
+OWNER = "%s:%d:%s" % (socket.gethostname(), os.getpid(), uuid.uuid4().hex[:8])
+STOP = threading.Event()
+
+
+class Conflict(Exception):
+    """The memory an update targets is no longer active (changed by a later write)."""
+
+
+# ------------------------------------------------------------------------------------------------------------- outbox
+def enqueue(kind, consumer, subject, payload, c=None):
+    oid = uuid.uuid4()
+    own = c is None
+    c = c or conn()
+    try:
+        c.execute("INSERT INTO outbox (id, kind, consumer, subject, payload) VALUES (%s,%s,%s,%s,%s)",
+                  (oid, kind, consumer, subject, Jsonb(payload)))
+    finally:
+        if own:
+            c.close()
+    return str(oid)
+
+
+# a subject's rows are delivered strictly in order: only the oldest pending row of a (consumer, subject) is claimable
+CLAIM_SQL = """
+UPDATE outbox SET lease_until = now() + make_interval(secs => %(lease)s), lease_owner = %(owner)s,
+                  attempts = attempts + 1
+WHERE id = (
+  SELECT o.id FROM outbox o
+  WHERE o.status = 'pending' AND o.next_at <= now() AND (o.lease_until IS NULL OR o.lease_until < now())
+    {only}
+    AND NOT EXISTS (SELECT 1 FROM outbox p WHERE p.status = 'pending' AND p.consumer = o.consumer
+                    AND p.subject = o.subject AND p.created_at < o.created_at)
+  ORDER BY o.created_at LIMIT 1 FOR UPDATE SKIP LOCKED)
+RETURNING *
+"""
+
+
+def claim(c, only_id=None):
+    sql = CLAIM_SQL.format(only="AND o.id = %(oid)s" if only_id else "")
+    return c.execute(sql, {"lease": C.LEASE_S, "owner": OWNER, "oid": only_id}).fetchone()
+
+
+def base_meta(row, attempt, kind):
+    p = row["payload"]
+    occ = parse_ts(p.get("occurred_at"))
+    meta = {"status": "active", "valid_from": iso(occ), "valid_from_ts": int(occ.timestamp()),
+            "created_at": iso(occ), "writer": p.get("writer") or "system", "source": p.get("source"),
+            "raw_ref": p.get("raw_ref"), "outbox_id": str(row["id"]), "attempt": attempt, "write_kind": kind}
+    if p.get("aspect"):
+        meta["aspect"] = p["aspect"]
+    return {k: v for k, v in meta.items() if v is not None}
+
+
+def obs_prompt(occ):
+    wd = "Monday Tuesday Wednesday Thursday Friday Saturday Sunday".split()[occ.weekday()]
+    return ("The new messages were actually exchanged at %s (Asia/Shanghai, %s). The Observation Date and Current Date "
+            "sections above show the day they were imported, NOT when they were said. Resolve every relative time "
+            "expression (yesterday, last week, next month, 昨天, 前天, 上周, 下个月, ...) against the actual conversation "
+            "time above and write absolute dates into the memories." % (occ.strftime("%Y-%m-%d %H:%M"), wd))
+
+
+def m0_add(row, attempt, messages, infer, extra_meta=None, prompt=None):
+    p = row["payload"]
+    meta = base_meta(row, attempt, row["kind"])
+    meta.update(extra_meta or {})
+    body = {"messages": messages, "user_id": row["subject"], "agent_id": row["consumer"], "metadata": meta, "infer": infer}
+    if p.get("expires_on"):
+        body["expiration_date"] = p["expires_on"]
+    if prompt:
+        body["prompt"] = prompt
+    st, r = m0("POST", "/memories", body)
+    if st not in (200, 201):
+        raise M0Rejected("mem0 add rejected %s %s" % (st, str(r)[:300]))
+    res = r.get("results", []) if isinstance(r, dict) else (r or [])
+    return [x.get("id") for x in res if x.get("id")]
+
+
+def m0_set_meta(mid, meta):
+    st, r = m0("PUT", "/memories/%s" % mid, {"metadata": meta})
+    if st not in (200, 201):
+        raise M0Rejected("mem0 update rejected %s %s" % (st, str(r)[:300]))
+
+
+def deliver(c, row):
+    """Deliver one outbox row. Returns progress; raises M0Error (retry), M0Rejected / ValueError (dead), Conflict."""
+    attempt = row["attempts"]
+    p, prog = row["payload"], dict(row["progress"] or {})
+    cons, subj = row["consumer"], row["subject"]
+    existing = rows_for_outbox(row["id"])
+    if row["kind"] in ("ingest", "add"):
+        if existing:  # an earlier attempt landed (response lost / timed out after the write)
+            prog.update(memory_ids=[x["id"] for x in existing], landed_before=True)
+            return prog
+        if row["kind"] == "ingest":
+            occ = parse_ts(p.get("occurred_at"))
+            mode = C.OBS_DATE_MODE
+            stamp = "[对话时间 %s] " % occ.astimezone(C.TZ8).strftime("%Y-%m-%d %H:%M") if mode in ("prefix", "both") else ""
+            msgs = [{"role": m["role"], "content": stamp + m["content"]} for m in p["messages"]]
+            ids = m0_add(row, attempt, msgs, True, prompt=obs_prompt(occ) if mode in ("prompt", "both") else None)
+            for mid in ids:
+                event(c, cons, subj, "extracted", mid, row["id"], "system:mem0", raw_ref=p.get("raw_ref"))
+            if not ids:
+                event(c, cons, subj, "extracted_empty", None, row["id"], "system:mem0", raw_ref=p.get("raw_ref"))
+        else:
+            ids = m0_add(row, attempt, [{"role": "user", "content": p["text"]}], False)
+            for mid in ids:
+                event(c, cons, subj, "added", mid, row["id"], p.get("writer"), aspect=p.get("aspect"))
+        prog.update(memory_ids=ids, extracted_empty=(not ids))
+        return prog
+    if row["kind"] == "update":
+        old_id = p["old_id"]
+        old = m0_get(old_id)
+        if not old:
+            raise ValueError("memory %s no longer exists" % old_id)
+        old_status = old["payload"].get("status", "active")
+        if old_status != "active":
+            if prog.get("new_id") and old["payload"].get("superseded_by") == prog["new_id"]:
+                prog["old_marked"] = old_status  # finished by an earlier attempt
+                return prog
+            if prog.get("new_id"):  # our replacement exists but the old one was changed by someone else
+                m0_set_meta(prog["new_id"], {"status": "retracted", "status_reason": "conflict",
+                                             "status_changed_by": "system:mem-gw", "status_changed_at": iso(now())})
+            raise Conflict("memory %s is already %s (by %s)" % (old_id, old_status, old["payload"].get("superseded_by")))
+        if not prog.get("new_id"):
+            if existing:
+                prog["new_id"] = existing[0]["id"]
+            else:
+                ids = m0_add(row, attempt, [{"role": "user", "content": p["new_text"]}], False, {"supersedes": old_id})
+                if not ids:
+                    raise ValueError("mem0 add returned no id")
+                prog["new_id"] = ids[0]
+            c.execute("UPDATE outbox SET progress = %s WHERE id = %s", (Jsonb(prog), row["id"]))
+            event(c, cons, subj, "added", prog["new_id"], row["id"], p.get("writer"), supersedes=old_id)
+        occ = parse_ts(p.get("occurred_at"))
+        status = "superseded" if p["reason"] == "changed" else "retracted"
+        m0_set_meta(old_id, {"status": status, "valid_to": iso(occ), "valid_to_ts": int(occ.timestamp()),
+                             "superseded_by": prog["new_id"], "status_reason": p["reason"],
+                             "status_changed_by": p.get("writer") or "system", "status_changed_at": iso(now())})
+        event(c, cons, subj, "status_changed", old_id, row["id"], p.get("writer"), to=status, reason=p["reason"],
+              superseded_by=prog["new_id"])
+        prog["old_marked"] = status
+        return prog
+    raise ValueError("unknown kind %s" % row["kind"])
+
+
+def process(c, row):
+    retry = True
+    try:
+        prog = deliver(c, row)
+        c.execute("UPDATE outbox SET status='done', progress=%s, done_at=now(), lease_until=NULL, lease_owner=NULL, "
+                  "last_error=NULL WHERE id=%s", (Jsonb(prog), row["id"]))
+        METRICS.inc("mem_gw_deliveries_total", kind=row["kind"], result="done")
+        return "done", prog
+    except Conflict as e:
+        c.execute("UPDATE outbox SET status='conflict', lease_until=NULL, lease_owner=NULL, last_error=%s WHERE id=%s",
+                  (str(e), row["id"]))
+        event(c, row["consumer"], row["subject"], "conflict", row["payload"].get("old_id"), row["id"], None, error=str(e))
+        METRICS.inc("mem_gw_deliveries_total", kind=row["kind"], result="conflict")
+        log("CONFLICT", row["id"], e)
+        return "conflict", str(e)
+    except M0Error as e:
+        err = str(e)
+    except (M0Rejected, ValueError, KeyError) as e:
+        err, retry = str(e) or repr(e), False
+    except Exception as e:  # noqa  (DB hiccup, bug): retry, the outbox row is the source of truth
+        err = repr(e)[:500]
+        traceback.print_exc()
+    age = (now() - row["created_at"]).total_seconds()
+    if retry and row["redrives"] == 0 and age < C.RETRY_WINDOW_S:
+        delay = C.BACKOFF[min(row["attempts"] - 1, len(C.BACKOFF) - 1)]
+        c.execute("UPDATE outbox SET next_at = now() + make_interval(secs => %s), lease_until=NULL, lease_owner=NULL, "
+                  "last_error=%s WHERE id=%s", (delay, err, row["id"]))
+        METRICS.inc("mem_gw_deliveries_total", kind=row["kind"], result="retry")
+        return "pending", err
+    c.execute("UPDATE outbox SET status='dead', retryable=%s, first_dead_at=coalesce(first_dead_at, now()), "
+              "last_dead_at=now(), lease_until=NULL, lease_owner=NULL, last_error=%s WHERE id=%s",
+              (retry, err, row["id"]))
+    if row["redrives"] == 0:
+        event(c, row["consumer"], row["subject"], "dead", None, row["id"], None, retryable=retry, error=err[:300])
+    METRICS.inc("mem_gw_deliveries_total", kind=row["kind"], result="dead")
+    log("DEAD", row["id"], "retryable" if retry else "permanent", err)
+    return "dead", err
+
+
+def try_inline(oid):
+    """Tool calls deliver once synchronously; if the row is queued behind others or fails, the workers take over."""
+    with conn() as c:
+        row = claim(c, only_id=oid)
+        if not row:
+            return "queued", None
+        return process(c, row)
+
+
+def worker_loop(n):
+    while not STOP.is_set():
+        try:
+            with conn() as c:
+                while not STOP.is_set():
+                    row = claim(c)
+                    if not row:
+                        STOP.wait(1)
+                        continue
+                    process(c, row)
+        except Exception:
+            traceback.print_exc()
+            STOP.wait(3)
+
+
+def release_leases():
+    """On shutdown: give rows this process still holds back to the queue at once (delivery is idempotent)."""
+    with conn() as c:
+        n = c.execute("UPDATE outbox SET lease_until=NULL, lease_owner=NULL WHERE lease_owner=%s AND status='pending'",
+                      (OWNER,)).rowcount
+    log("released leases", n)
+    return n
+
+
+# ------------------------------------------------------------------------------------------------------ housekeeping
+def reconcile():
+    """Several attempts of one outbox row landed: keep the lowest attempt, delete the rest (via Mem0, history kept).
+    Only rows finished within the lookback window are checked."""
+    with conn() as c:
+        ids = [r["id"] for r in c.execute(
+            "SELECT id::text AS id FROM outbox WHERE status='done' AND done_at > now() - make_interval(secs => %s)",
+            (C.RECONCILE_LOOKBACK_S,)).fetchall()]
+    if not ids:
+        return {"duplicate_groups": 0, "deleted": 0, "checked": 0}
+    rows = m0_rows("payload->>'outbox_id' = ANY(%s)", (ids,))
+    by = {}
+    for r in rows:
+        by.setdefault(r["payload"]["outbox_id"], []).append(r)
+    deleted, groups = 0, 0
+    with conn() as c:
+        for oid, rs in by.items():
+            atts = sorted({int(r["payload"].get("attempt", 0)) for r in rs})
+            if len(atts) < 2:
+                continue
+            groups += 1
+            for r in rs:
+                a = int(r["payload"].get("attempt", 0))
+                if a != atts[0]:
+                    m0("DELETE", "/memories/%s" % r["id"])
+                    c.execute("INSERT INTO reconcile_log (outbox_id, deleted_memory_id, kept_attempt, deleted_attempt) "
+                              "VALUES (%s,%s,%s,%s)", (oid, r["id"], atts[0], a))
+                    event(c, r["payload"].get("agent_id") or "", r["payload"].get("user_id") or "", "deleted_duplicate",
+                          r["id"], oid, "system:reconcile", kept_attempt=atts[0], deleted_attempt=a)
+                    deleted += 1
+    return {"duplicate_groups": groups, "deleted": deleted, "checked": len(ids)}
+
+
+def expire_sweep():
+    today = now().date().isoformat()
+    rows = m0_rows("payload->>'status' = 'active' AND payload ? 'expiration_date' AND payload->>'expiration_date' < %s",
+                   (today,))
+    n = 0
+    with conn() as c:
+        for r in rows:
+            d = dt.datetime.fromisoformat(r["payload"]["expiration_date"][:10]).replace(tzinfo=C.TZ8)
+            m0_set_meta(r["id"], {"status": "superseded", "valid_to": iso(d), "valid_to_ts": int(d.timestamp()),
+                                  "status_reason": "expired", "status_changed_by": "system:expiry",
+                                  "status_changed_at": iso(now())})
+            event(c, r["payload"].get("agent_id") or "", r["payload"].get("user_id") or "", "status_changed", r["id"],
+                  None, "system:expiry", to="superseded", reason="expired")
+            n += 1
+    return {"expired": n}
+
+
+def redrive(ids=None, force=False):
+    """Put dead rows back into the queue. Automatic: retryable rows whose last death is older than REDRIVE_EVERY_S and
+    whose first death is within REDRIVE_FOR_S. Manual (ids given, force): any dead row."""
+    with conn() as c:
+        if ids:
+            rows = c.execute("UPDATE outbox SET status='pending', next_at=now(), redrives=redrives+1, lease_until=NULL "
+                             "WHERE status='dead' AND id::text = ANY(%s) " + ("" if force else "AND retryable ") +
+                             "RETURNING id::text AS id, consumer, subject", (ids,)).fetchall()
+        else:
+            rows = c.execute(
+                "UPDATE outbox SET status='pending', next_at=now(), redrives=redrives+1, lease_until=NULL "
+                "WHERE status='dead' AND retryable AND last_dead_at <= now() - make_interval(secs => %s) "
+                "AND first_dead_at > now() - make_interval(secs => %s) RETURNING id::text AS id, consumer, subject",
+                (C.REDRIVE_EVERY_S, C.REDRIVE_FOR_S)).fetchall()
+        for r in rows:
+            event(c, r["consumer"], r["subject"], "redriven", None, r["id"], "system:redrive" if not ids else "admin")
+    if rows:
+        METRICS.inc("mem_gw_redrives_total", len(rows))
+        log("redriven", len(rows))
+    return {"redriven": [r["id"] for r in rows]}
+
+
+def housekeeping_loop():
+    last_redrive = 0.0
+    last_sweep = time.time()
+    while not STOP.wait(C.TICK_S):
+        try:
+            if time.time() - last_redrive >= min(C.REDRIVE_EVERY_S, 600):
+                last_redrive = time.time()
+                redrive()
+            if time.time() - last_sweep >= C.HOUSEKEEPING_EVERY_S:
+                last_sweep = time.time()
+                log("housekeeping", reconcile(), expire_sweep())
+        except Exception:
+            traceback.print_exc()
+
+
+# ------------------------------------------------------------------------------------------------------------- tools
+def fmt_memory(x):
+    md = x.get("metadata") or {}
+    out = {"id": x.get("id"), "text": x.get("memory"), "status": md.get("status"), "valid_from": md.get("valid_from")}
+    for k in ("valid_to", "status_reason", "superseded_by", "supersedes", "aspect", "writer"):
+        if md.get(k):
+            out[k] = md[k]
+    if x.get("expiration_date"):
+        out["expires_on"] = x["expiration_date"]
+    out["_outbox_id"] = md.get("outbox_id")
+    return out
+
+
+def _siblings(consumer, subject, results):
+    """Other active memories extracted from the same write as a hit (Mem0 splits one multi-turn fact into several)."""
+    oids = sorted({m["_outbox_id"] for m in results if m.get("_outbox_id")})
+    if not oids:
+        return
+    seen = {m["id"] for m in results}
+    rows = m0_rows("payload->>'outbox_id' = ANY(%s) AND payload->>'user_id' = %s AND payload->>'agent_id' = %s "
+                   "AND coalesce(payload->>'status', 'active') = 'active'", (oids, subject, consumer))
+    by = {}
+    for r in rows:
+        if r["id"] not in seen:
+            by.setdefault(r["payload"]["outbox_id"], []).append(r)
+    for m in results:
+        rel = by.get(m.get("_outbox_id")) or []
+        if rel:
+            m["related"] = [{"id": r["id"], "text": r["payload"].get("data"), "valid_from": r["payload"].get("valid_from")}
+                            for r in sorted(rel, key=lambda r: r["id"])[:C.SIBLINGS_MAX]]
+
+
+def pending_writes(consumer, subject):
+    with conn() as c:
+        rows = c.execute(
+            "SELECT id::text AS id, kind, payload, status, created_at FROM outbox WHERE consumer=%s AND subject=%s "
+            "AND kind IN ('add','update') AND status IN ('pending','dead') ORDER BY created_at DESC LIMIT %s",
+            (consumer, subject, C.PENDING_MAX)).fetchall()
+    out = []
+    for r in rows:
+        p = r["payload"]
+        item = {"outbox_id": r["id"], "kind": r["kind"], "state": "queued" if r["status"] == "pending" else "failed",
+                "text": p.get("text") if r["kind"] == "add" else p.get("new_text"), "queued_at": iso(r["created_at"])}
+        if r["kind"] == "update":
+            item.update(replaces=p.get("old_id"), reason=p.get("reason"))
+        out.append(item)
+    return out
+
+
+def tool_search(consumer, subject, query, top_k=5, include_history=False, at=None):
+    t0 = time.time()
+    top_k = max(1, min(int(top_k or 5), 50))
+    filters = {"user_id": subject, "agent_id": consumer}
+    body = {"query": query, "top_k": top_k}
+    if at:
+        t = int(parse_ts(at).timestamp())
+        filters["status"] = {"in": ["active", "superseded"]}
+        filters["valid_from_ts"] = {"lte": t}
+        body["top_k"] = top_k * 3
+        body["show_expired"] = True
+    elif include_history:
+        filters["status"] = {"in": ["active", "superseded", "retracted"]}
+        body["show_expired"] = True
+    else:
+        filters["status"] = "active"
+    body["filters"] = filters
+    warning = None
+    try:
+        st, r = m0("POST", "/search", body, timeout=60)
+    except M0Error as e:  # store down: still show the caller's queued writes (read-your-writes)
+        st, r, warning = 200, {"results": []}, "memory store unavailable (%s); only queued writes are shown" % str(e)[:120]
+    if st != 200:
+        raise M0Rejected("search failed %s %s" % (st, str(r)[:300]))
+    res = r.get("results", []) if isinstance(r, dict) else (r or [])
+    out = [fmt_memory(x) for x in res]
+    if at:
+        out = [m for m in out if m["status"] == "active" or
+               (m.get("valid_to") and parse_ts(m["valid_to"]).timestamp() > t)][:top_k]
+    if C.SIBLINGS and out:
+        _siblings(consumer, subject, out)
+    for m in out:
+        m.pop("_outbox_id", None)
+    resp = {"results": out}
+    if warning:
+        resp["warning"] = warning
+    pend = pending_writes(consumer, subject)
+    if pend:
+        resp["pending"] = pend
+        changing = {p["replaces"]: p for p in pend if p.get("replaces")}
+        for m in out:
+            if m["id"] in changing:
+                m["pending_change"] = {"outbox_id": changing[m["id"]]["outbox_id"], "reason": changing[m["id"]]["reason"]}
+    METRICS.inc("mem_gw_search_seconds_sum", time.time() - t0)
+    METRICS.inc("mem_gw_search_seconds_count")
+    return resp
+
+
+def _write_result(oid, st, info, done_fields):
+    res = {"outbox_id": oid, "state": st}
+    if st == "done":
+        res.update(done_fields(info))
+    elif st == "queued":
+        res["note"] = "queued behind earlier writes of this subject; memory_search shows it under `pending` until stored"
+    elif st == "pending":
+        res["note"] = "Mem0 is unavailable; the write is kept and retried automatically (shown under `pending`)"
+    elif info:
+        res["error"] = str(info)[:300]
+    return res
+
+
+def tool_add(consumer, subject, a, writer):
+    if not (a.get("text") or "").strip():
+        raise ValueError("text is required")
+    payload = {"text": a["text"], "aspect": a.get("aspect"), "expires_on": a.get("expires_on"),
+               "writer": writer, "source": a.get("source"), "raw_ref": a.get("raw_ref"),
+               "occurred_at": a.get("occurred_at") or iso(now())}
+    oid = enqueue("add", consumer, subject, payload)
+    st, info = try_inline(oid)
+    return _write_result(oid, st, info, lambda i: {"id": (i.get("memory_ids") or [None])[0]})
+
+
+def tool_update(consumer, subject, a, writer):
+    if a.get("reason") not in ("changed", "mistaken"):
+        raise ValueError("reason must be changed or mistaken")
+    if not (a.get("new_text") or "").strip():
+        raise ValueError("new_text is required")
+    old = m0_get(a.get("id") or "")
+    if not old:
+        return {"error": "memory %s not found" % a.get("id")}
+    pl = old["payload"]
+    if pl.get("user_id") != subject or pl.get("agent_id") != consumer:
+        return {"error": "memory %s not found" % a["id"]}  # do not reveal other scopes
+    if pl.get("status", "active") != "active":
+        return {"error": "memory %s is already %s" % (a["id"], pl.get("status"))}
+    payload = {"old_id": a["id"], "new_text": a["new_text"], "reason": a["reason"],
+               "writer": writer, "source": a.get("source"), "raw_ref": a.get("raw_ref"),
+               "aspect": a.get("aspect") or pl.get("aspect"), "occurred_at": a.get("occurred_at") or iso(now())}
+    oid = enqueue("update", consumer, subject, payload)
+    st, info = try_inline(oid)
+    return _write_result(oid, st, info, lambda i: {"new_id": i.get("new_id"), "old_status": i.get("old_marked")})
+
+
+def ingest(a, writer):
+    """System write: raw messages + outbox row in one transaction; Mem0 extracts (infer=true), no conflict check."""
+    for k in ("consumer", "subject", "messages"):
+        if not a.get(k):
+            raise ValueError("%s is required" % k)
+    occ = parse_ts(a.get("occurred_at"))
+    with conn() as c:
+        with c.transaction():
+            ids = []
+            for m in a["messages"]:
+                r = c.execute("INSERT INTO raw_message (consumer, subject, role, name, content, occurred_at, writer, source) "
+                              "VALUES (%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id",
+                              (a["consumer"], a["subject"], m["role"], m.get("name"), m["content"], occ,
+                               a.get("writer") or writer, a.get("source"))).fetchone()
+                ids.append(r["id"])
+            raw_ref = "raw:" + ",".join(str(i) for i in ids)
+            oid = enqueue("ingest", a["consumer"], a["subject"],
+                          {"messages": [{"role": m["role"], "content": m["content"]} for m in a["messages"]],
+                           "occurred_at": iso(occ), "writer": a.get("writer") or writer, "source": a.get("source"),
+                           "raw_ref": raw_ref}, c)
+    return {"outbox_id": oid, "raw_ref": raw_ref}
+
+
+# -------------------------------------------------------------------------------------------------------- admin/stats
+def gauges():
+    out = []
+    try:
+        with conn() as c:
+            for r in c.execute("SELECT kind, status, count(*) AS n FROM outbox GROUP BY 1,2").fetchall():
+                out.append(("mem_gw_outbox", (("kind", r["kind"]), ("status", r["status"])), r["n"]))
+            r = c.execute("SELECT coalesce(extract(epoch FROM now() - min(created_at)), 0) AS s FROM outbox "
+                          "WHERE status='pending'").fetchone()
+            out.append(("mem_gw_outbox_oldest_pending_seconds", (), round(float(r["s"]), 1)))
+            r = c.execute("SELECT count(*) AS n FROM outbox WHERE status='dead' AND (NOT coalesce(retryable, false) "
+                          "OR first_dead_at <= now() - make_interval(secs => %s))", (C.REDRIVE_FOR_S,)).fetchone()
+            out.append(("mem_gw_dead_unrecoverable", (), r["n"]))
+            r = c.execute("SELECT count(*) AS n FROM outbox WHERE status='conflict'").fetchone()
+            out.append(("mem_gw_conflicts", (), r["n"]))
+        out.append(("mem_gw_up", (), 1))
+    except Exception:  # noqa
+        out.append(("mem_gw_up", (), 0))
+    return out
+
+
+def stats():
+    out = {}
+    with conn() as c:
+        out["outbox"] = c.execute("SELECT kind, status, count(*) n, max(attempts) max_attempts FROM outbox "
+                                  "GROUP BY 1,2 ORDER BY 1,2").fetchall()
+        out["raw_messages"] = c.execute("SELECT count(*) n FROM raw_message").fetchone()["n"]
+        out["events"] = c.execute("SELECT count(*) n FROM memory_event").fetchone()["n"]
+        out["reconciled_deleted"] = c.execute("SELECT count(*) n FROM reconcile_log").fetchone()["n"]
+    rows = m0_rows("true", ())
+    out["memories"] = len(rows)
+    by_status = {}
+    for r in rows:
+        k = r["payload"].get("status", "<missing>")
+        by_status[k] = by_status.get(k, 0) + 1
+    out["by_status"] = by_status
+    return out
+
+
+def outbox_rows(ids):
+    with conn() as c:
+        return c.execute("SELECT id::text id, kind, consumer, subject, status, attempts, redrives, retryable, progress, "
+                         "last_error, created_at, done_at, first_dead_at, last_dead_at FROM outbox WHERE id::text = ANY(%s)",
+                         (ids,)).fetchall()
