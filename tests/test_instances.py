@@ -72,6 +72,17 @@ def tool(s, inst, name, key=ADMIN_KEY, **args):
     return r
 
 
+def wait_done(s, inst, oid, timeout=30):
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        st, r = s.call("POST", "/v1/admin/outbox", {"instance": inst, "ids": [oid]})
+        assert st == 200, r
+        if r["rows"][0]["status"] == "done":
+            return r["rows"][0]
+        time.sleep(0.2)
+    raise AssertionError("outbox %s/%s not done: %s" % (inst, oid, r))
+
+
 def mcp_call(s, caller, name, args):
     hdr = dict(MCP_HDR, **{"x-mcp-router-caller": caller, "x-mem-consumer": SCOPE["consumer"],
                            "x-mem-subject": SCOPE["subject"]})
@@ -97,6 +108,7 @@ def test_rest_routing_and_data_isolation(multi):
     st, ing = s.call("POST", "/v1/ingest", dict(SCOPE, instance="b", messages=[{"role": "user", "content": "b 的原话"}]),
                      key=INGEST_KEY)
     assert st == 202, ing
+    wait_done(s, "b", ing["outbox_id"])
     assert b.gw_sql("SELECT content FROM raw_message") == [("b 的原话",)]
     assert a.gw_sql("SELECT count(*) FROM raw_message") == [(0,)]
 
@@ -196,11 +208,7 @@ def test_move_one_subject_out(multi, tmp_path):
         st, r = s.call("POST", "/v1/ingest", dict(scope, instance="a", messages=[{"role": "user", "content": text}]),
                        key=INGEST_KEY)
         assert st == 202
-        for _ in range(100):
-            _, rows = s.call("POST", "/v1/admin/outbox", {"instance": "a", "ids": [r["outbox_id"]]})
-            if rows["rows"][0]["status"] == "done":
-                break
-            time.sleep(0.2)
+        wait_done(s, "a", r["outbox_id"])
     t(other, "memory_add", text="妈妈喜欢养花")
 
     drill = Inst("drill")
