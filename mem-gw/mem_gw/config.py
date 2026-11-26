@@ -4,6 +4,7 @@ import datetime as dt
 import hashlib
 import json
 import os
+import re
 
 
 def _int(name, default):
@@ -23,24 +24,87 @@ def _json(name, default):
 
 TZ8 = dt.timezone(dt.timedelta(hours=8))
 
-# Mem0 server (only mem-gw talks to it; NetworkPolicy enforces that)
-M0_URL = os.environ.get("M0_URL", "http://mem0:8000").rstrip("/")
-M0_KEY = os.environ.get("M0_ADMIN_KEY", "")
-M0_TIMEOUT = _float("GW_M0_TIMEOUT", 30)
-M0_DB = os.environ.get("M0_DB", "mem0")
-M0_TABLE = os.environ.get("M0_TABLE", "memories_1024")
+# instances -----------------------------------------------------------------------------------------------------------
+# Every instance is physically separate: its own Mem0 server, its own PG role and databases (Mem0 vectors, Mem0 app,
+# and mem-gw's raw_message / outbox / memory_event), its own workers. mem-gw routes each caller / service request to one.
+#
+# GW_INSTANCES = {"<name>": {"m0_url": "http://mem0-<name>:8000", "m0_db": "mem0_<name>", "m0_table": "memories_1024",
+#                            "gw_db": "mem_gw_<name>", "pg_user": "mem_<name>", "secret_dir": "/secrets/<name>",
+#                            "workers": 2}}
+#   secret_dir holds the files `pg-password` and `mem0-admin-key` (a mounted Secret); `pg_password` / `m0_key` may be
+#   given inline instead (tests). pg_host / pg_port default to PG_HOST / PG_PORT.
+# Without GW_INSTANCES there is one instance, GW_DEFAULT_INSTANCE (default "default"), built from the single-instance
+# variables below (M0_URL, M0_ADMIN_KEY, M0_DB, M0_TABLE, GW_DB, PG_USER, PG_PASSWORD) - what the CronJobs use.
+PG_HOST = os.environ.get("PG_HOST", "postgresql.db.svc.cluster.local")
+PG_PORT = _int("PG_PORT", 5432)
+WORKERS = _int("GW_WORKERS", 4)  # per instance, unless the instance sets `workers`
+NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,30}$")
 
-# PostgreSQL (mem_gw database + read-only queries on Mem0's vector table)
-PG = dict(
-    host=os.environ.get("PG_HOST", "postgresql.db.svc.cluster.local"),
-    port=_int("PG_PORT", 5432),
-    user=os.environ.get("PG_USER", "mem_svc"),
-    password=os.environ.get("PG_PASSWORD", ""),
-)
-GW_DB = os.environ.get("GW_DB", "mem_gw")
+
+class Instance:
+    def __init__(self, name, d):
+        if not NAME_RE.match(name):
+            raise SystemExit("bad instance name %r" % name)
+        sec = d.get("secret_dir")
+
+        def secret(fname, inline):
+            if d.get(inline):
+                return d[inline]
+            if sec and os.path.exists(os.path.join(sec, fname)):
+                with open(os.path.join(sec, fname)) as f:
+                    return f.read().strip()
+            return ""
+
+        self.name = name
+        self.m0_url = (d.get("m0_url") or "http://mem0-%s:8000" % name).rstrip("/")
+        self.m0_key = secret("mem0-admin-key", "m0_key")
+        self.m0_db = d.get("m0_db") or "mem0_" + name
+        self.m0_table = d.get("m0_table") or "memories_1024"
+        self.gw_db = d.get("gw_db") or "mem_gw_" + name
+        self.pg = dict(host=d.get("pg_host") or PG_HOST, port=int(d.get("pg_port") or PG_PORT),
+                       user=d.get("pg_user") or "mem_" + name, password=secret("pg-password", "pg_password"))
+        self.workers = int(d.get("workers") or WORKERS)
+
+    def __repr__(self):
+        return "Instance(%s)" % self.name
+
+
+def _legacy():
+    return {"m0_url": os.environ.get("M0_URL", "http://mem0:8000"), "m0_key": os.environ.get("M0_ADMIN_KEY", ""),
+            "m0_db": os.environ.get("M0_DB", "mem0"), "m0_table": os.environ.get("M0_TABLE", "memories_1024"),
+            "gw_db": os.environ.get("GW_DB", "mem_gw"), "pg_user": os.environ.get("PG_USER", "mem_svc"),
+            "pg_password": os.environ.get("PG_PASSWORD", "")}
+
+
+def _load_instances():
+    raw = _json("GW_INSTANCES", None)
+    if not raw:
+        raw = {os.environ.get("GW_DEFAULT_INSTANCE", "default"): _legacy()}
+    out = {n: Instance(n, d or {}) for n, d in raw.items()}
+    for attr in ("gw_db", "m0_db", "m0_url"):  # two instances must never share a store
+        vals = [(getattr(i, attr), i.pg["host"], i.pg["port"]) if attr != "m0_url" else i.m0_url for i in out.values()]
+        if len(set(vals)) != len(vals):
+            raise SystemExit("GW_INSTANCES: two instances share %s" % attr)
+    return out
+
+
+INSTANCES = _load_instances()
+
+
+def instance(name=None):
+    """The named instance; without a name only when there is exactly one. Raises LookupError."""
+    if not name:
+        if len(INSTANCES) == 1:
+            return next(iter(INSTANCES.values()))
+        raise LookupError("instance is required (one of %s)" % ", ".join(sorted(INSTANCES)))
+    if name not in INSTANCES:
+        raise LookupError("unknown instance %s" % name)
+    return INSTANCES[name]
+
+
+M0_TIMEOUT = _float("GW_M0_TIMEOUT", 30)
 
 LISTEN_PORT = _int("GW_PORT", 8080)
-WORKERS = _int("GW_WORKERS", 4)
 LEASE_S = _int("GW_LEASE_S", 120)
 # a tool write is held back from the background workers this long, so the calling tool delivers it itself
 INLINE_HOLD_S = _int("GW_INLINE_HOLD_S", 30)
@@ -73,10 +137,13 @@ PENDING_MAX = _int("GW_PENDING_MAX", 10)
 
 # identity -----------------------------------------------------------------------------------------------------------
 # MCP (/mcp): mcp-router verifies LiteLLM's JWT and adds x-mcp-router-caller / x-mem-consumer / x-mem-subject.
-# mem-gw checks the three against this table: {"<litellm user id>": {"consumer": "...", "subject": "..."}}
+# mem-gw checks the three against this table and routes to the binding's instance:
+#   {"<litellm user id>": {"consumer": "...", "subject": "...", "instance": "..."}}
+# `instance` may be left out only when there is exactly one instance.
 BINDINGS = _json("GW_BINDINGS", {})
 # REST (/v1/...): service keys. [{"name": "...", "sha256": "<hex of the key>", "scopes": ["ingest","tools","admin"],
-#                                 "consumers": ["*"] | [...], "subjects": ["*"] | [...]}]
+#                                 "instances": ["*"] | [...] (default all), "consumers": ["*"] | [...],
+#                                 "subjects": ["*"] | [...]}]
 SERVICE_KEYS = _json("GW_SERVICE_KEYS", [])
 
 

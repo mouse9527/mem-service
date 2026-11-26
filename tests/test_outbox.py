@@ -15,7 +15,7 @@ def test_retry_then_dead_then_auto_redrive(make_stack):
     dead = s.wait_outbox(oid, "dead", timeout=30)  # retry window 4 s in tests
     assert dead["retryable"] is True and dead["first_dead_at"]
     st, metrics = s.call("GET", "/metrics", key=None)
-    assert 'mem_gw_outbox{kind="add",status="dead"} 1' in metrics
+    assert 'mem_gw_outbox{kind="add",mem_instance="default",status="dead"} 1' in metrics
     s.fake.set_fault("pass")
     done = s.wait_outbox(oid, "done", timeout=30)  # re-driven automatically (every 3 s in tests)
     assert done["redrives"] >= 1
@@ -40,7 +40,7 @@ def test_permanent_error_is_not_redriven(make_stack):
     time.sleep(4)
     assert s.outbox(u["outbox_id"])["status"] == "dead"
     st, metrics = s.call("GET", "/metrics", key=None)
-    assert "mem_gw_dead_unrecoverable 1" in metrics
+    assert 'mem_gw_dead_unrecoverable{mem_instance="default"} 1' in metrics
 
 
 def test_landed_but_response_lost_is_not_duplicated(stack):

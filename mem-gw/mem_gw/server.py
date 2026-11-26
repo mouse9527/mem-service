@@ -3,11 +3,14 @@
 
   POST /mcp                    MCP (Streamable HTTP, JSON responses) for agents. Identity comes ONLY from mcp-router:
                                x-mcp-router-caller (verified LiteLLM user id) + x-mem-consumer + x-mem-subject, checked
-                               against GW_BINDINGS. The tools have no consumer / subject argument.
+                               against GW_BINDINGS; the binding names the instance. The tools have no consumer / subject
+                               / instance argument.
   POST /v1/ingest              system writes (raw conversation), service key with scope `ingest`
-  POST /v1/tools/<tool>        the same three tools over REST, service key with scope `tools` (consumer/subject in body)
+  POST /v1/tools/<tool>        the same three tools over REST, service key with scope `tools`
   GET|POST /v1/admin/...       stats / outbox / redrive / reconcile / expire / export, service key with scope `admin`
-  GET /health (PG), /livez (process), /metrics (Prometheus)
+                               REST bodies (admin GET: query string) carry `instance` (may be left out when there is
+                               only one) and, where it applies, consumer / subject.
+  GET /health (process + per-instance readiness, never fails because of one instance), /livez, /metrics
 """
 import hmac
 import json
@@ -23,7 +26,7 @@ from . import config as C
 from . import core
 from .export import export_scope
 from .metrics import METRICS, render
-from .store import M0Error, M0Rejected, conn, init_schema, log
+from .store import M0Error, M0Rejected, log
 
 SERVER_NAME = "mem-gw"
 VERSION = "1.0.0"
@@ -84,11 +87,21 @@ def service_key(headers, scope):
     raise HttpError(401, "unknown service key")
 
 
-def key_allows(k, consumer, subject):
+def resolve_instance(name):
+    try:
+        return C.instance(name)
+    except LookupError as e:
+        raise HttpError(400, str(e))
+
+
+def key_allows(k, inst, consumer=None, subject=None, scoped=True):
+    """inst: the instance the request goes to. scoped=False (admin calls that span an instance): only the instance."""
     def ok(lst, v):
         lst = lst or []
         return "*" in lst or v in lst
-    if not (ok(k.get("consumers"), consumer) and ok(k.get("subjects"), subject)):
+    if not ok(k.get("instances", ["*"]), inst.name):
+        raise HttpError(403, "key %s may not use instance %s" % (k.get("name"), inst.name))
+    if scoped and not (ok(k.get("consumers"), consumer) and ok(k.get("subjects"), subject)):
         raise HttpError(403, "key %s may not use %s/%s" % (k.get("name"), consumer, subject))
 
 
@@ -101,20 +114,24 @@ def mcp_identity(headers):
     b = C.BINDINGS.get(caller)
     if not b or b.get("consumer") != consumer or b.get("subject") != subject:
         raise HttpError(403, "caller is not bound to this scope")
-    return caller, consumer, subject
+    try:
+        inst = C.instance(b.get("instance"))
+    except LookupError:
+        raise HttpError(403, "caller's binding names no usable instance")
+    return caller, inst, consumer, subject
 
 
 # ---------------------------------------------------------------------------------------------------------------- MCP
-def call_tool(name, args, consumer, subject, writer, transport):
-    METRICS.inc("mem_gw_tool_calls_total", tool=name, transport=transport)
+def call_tool(inst, name, args, consumer, subject, writer, transport):
+    METRICS.inc("mem_gw_tool_calls_total", tool=name, transport=transport, mem_instance=inst.name)
     args = dict(args or {})
     if name == "memory_search":
-        return core.tool_search(consumer, subject, args.get("query") or "", args.get("top_k", 5),
+        return core.tool_search(inst, consumer, subject, args.get("query") or "", args.get("top_k", 5),
                                 bool(args.get("include_history", False)), args.get("at"))
     if name == "memory_add":
-        return core.tool_add(consumer, subject, args, writer)
+        return core.tool_add(inst, consumer, subject, args, writer)
     if name == "memory_update":
-        return core.tool_update(consumer, subject, args, writer)
+        return core.tool_update(inst, consumer, subject, args, writer)
     raise KeyError(name)
 
 
@@ -145,9 +162,9 @@ def mcp_one(msg, ident):
         name = p.get("name")
         if name not in {t["name"] for t in TOOLS}:
             return err(-32602, "unknown tool %s" % name)
-        caller, consumer, subject = ident
+        caller, inst, consumer, subject = ident
         try:
-            res = call_tool(name, p.get("arguments"), consumer, subject, writer=consumer, transport="mcp")
+            res = call_tool(inst, name, p.get("arguments"), consumer, subject, writer=consumer, transport="mcp")
             is_err = isinstance(res, dict) and "error" in res and len(res) == 1
         except (ValueError, M0Rejected) as e:
             res, is_err = {"error": str(e)[:300]}, True
@@ -226,19 +243,20 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/livez":
             return self.send(200, {"ok": True})
         if u.path == "/health":
-            with conn() as c:
-                c.execute("SELECT 1")
-            return self.send(200, {"ok": True})
+            return self.send(200, {"ok": True, "instances": {n: bool(core.READY.get(n)) for n in C.INSTANCES}})
         if u.path == "/metrics":
             return self.send(200, render(core.gauges()), "text/plain; version=0.0.4; charset=utf-8")
         if u.path == "/mcp":
             return self.send(405, {"error": "use POST (no server-initiated stream)"}, headers={"Allow": "POST"})
         if u.path.startswith("/v1/admin/"):
-            service_key(self.headers, "admin")
+            k = service_key(self.headers, "admin")
+            inst = resolve_instance(q.get("instance"))
+            key_allows(k, inst, scoped=False)
             if u.path == "/v1/admin/stats":
-                return self.send(200, core.stats())
+                return self.send(200, core.stats(inst))
             if u.path == "/v1/admin/export":
-                return self.send(200, export_scope(q.get("consumer"), q.get("subject")))
+                core.require_ready(inst)
+                return self.send(200, export_scope(inst, q.get("consumer"), q.get("subject")))
         raise HttpError(404, "not found")
 
     def _post(self):
@@ -248,27 +266,32 @@ class Handler(BaseHTTPRequestHandler):
         a = self.body()
         if u.path == "/v1/ingest":
             k = service_key(self.headers, "ingest")
-            key_allows(k, a.get("consumer"), a.get("subject"))
-            return self.send(202, core.ingest(a, writer="key:%s" % k.get("name")))
+            inst = resolve_instance(a.pop("instance", None))
+            key_allows(k, inst, a.get("consumer"), a.get("subject"))
+            return self.send(202, core.ingest(inst, a, writer="key:%s" % k.get("name")))
         if u.path.startswith("/v1/tools/"):
             k = service_key(self.headers, "tools")
+            inst = resolve_instance(a.pop("instance", None))
             cons, subj = a.pop("consumer", None), a.pop("subject", None)
-            key_allows(k, cons, subj)
+            key_allows(k, inst, cons, subj)
             name = u.path.rsplit("/", 1)[1]
             if name not in {t["name"] for t in TOOLS}:
                 raise HttpError(404, "unknown tool")
             writer = a.pop("writer", None) or "key:%s" % k.get("name")
-            return self.send(200, call_tool(name, a, cons, subj, writer, transport="rest"))
+            return self.send(200, call_tool(inst, name, a, cons, subj, writer, transport="rest"))
         if u.path.startswith("/v1/admin/"):
-            service_key(self.headers, "admin")
+            k = service_key(self.headers, "admin")
+            inst = resolve_instance(a.get("instance"))
+            key_allows(k, inst, scoped=False)
+            core.require_ready(inst)
             if u.path == "/v1/admin/outbox":
-                return self.send(200, {"rows": core.outbox_rows(a["ids"])})
+                return self.send(200, {"rows": core.outbox_rows(inst, a["ids"])})
             if u.path == "/v1/admin/redrive":
-                return self.send(200, core.redrive(a.get("ids") or None, force=bool(a.get("force"))))
+                return self.send(200, core.redrive(inst, a.get("ids") or None, force=bool(a.get("force"))))
             if u.path == "/v1/admin/reconcile":
-                return self.send(200, core.reconcile())
+                return self.send(200, core.reconcile(inst))
             if u.path == "/v1/admin/expire":
-                return self.send(200, core.expire_sweep())
+                return self.send(200, core.expire_sweep(inst))
         raise HttpError(404, "not found")
 
     def _mcp(self):
@@ -292,11 +315,8 @@ class Server(ThreadingHTTPServer):
 
 
 def serve():
-    init_schema()
-    workers = [threading.Thread(target=core.worker_loop, args=(i,), daemon=True) for i in range(C.WORKERS)]
-    for t in workers:
-        t.start()
-    threading.Thread(target=core.housekeeping_loop, daemon=True).start()
+    for inst in C.INSTANCES.values():
+        core.start_instance(inst)
     httpd = Server(("0.0.0.0", C.LISTEN_PORT), Handler)
 
     def on_term(signum, frame):
@@ -306,9 +326,13 @@ def serve():
 
     signal.signal(signal.SIGTERM, on_term)
     signal.signal(signal.SIGINT, on_term)
-    log("mem-gw listening :%d, workers %d, obs-date %s, owner %s" % (C.LISTEN_PORT, C.WORKERS, C.OBS_DATE_MODE, core.OWNER))
+    log("mem-gw listening :%d, instances %s, obs-date %s, owner %s" % (
+        C.LISTEN_PORT, ",".join("%s(%d)" % (i.name, i.workers) for i in C.INSTANCES.values()), C.OBS_DATE_MODE,
+        core.OWNER))
     httpd.serve_forever()
     deadline = time.time() + 20
+    with core._THREADS_LOCK:
+        workers = list(core.THREADS)
     for t in workers:
         t.join(max(0.1, deadline - time.time()))
     try:

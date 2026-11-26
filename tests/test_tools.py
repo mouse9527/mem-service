@@ -14,6 +14,8 @@ def test_health_and_metrics(stack):
     st, body = stack.call("GET", "/metrics", key=None)
     assert st == 200
     assert "mem_gw_up 1" in body
+    assert 'mem_gw_instance_up{mem_instance="default"} 1' in body
+    assert stack.call("GET", "/health", key=None)[1]["instances"] == {"default": True}
     assert "mem_gw_outbox_oldest_pending_seconds" in body
 
 
@@ -130,13 +132,19 @@ def test_export_import_roundtrip(stack, tmp_path):
     assert manifest["files"]["raw_messages.jsonl"]["rows"] >= 1
 
     recreate_db("m0_import")
+    recreate_db("gw_import")
     dsn = "host=%(host)s port=%(port)s user=%(user)s password=%(password)s dbname=m0_import" % PG
     target = FakeMem0(dsn, "memories", free_port())
     try:
-        env2 = dict(env, M0_URL="http://127.0.0.1:%d" % target.port)
+        # the import target is a separate instance: its own Mem0 and its own mem-gw database
+        env2 = dict(env, M0_URL="http://127.0.0.1:%d" % target.port, GW_DB="gw_import", M0_DB="m0_import")
         p = subprocess.run([sys.executable, "-m", "mem_gw", "import", "--src", str(out)], env=env2, cwd=GW_DIR,
                            capture_output=True, text=True)
         assert p.returncode == 0, p.stderr
+        p = subprocess.run([sys.executable, "-m", "mem_gw", "verify", "--src", str(out)], env=env2, cwd=GW_DIR,
+                           capture_output=True, text=True)
+        assert p.returncode == 0, p.stdout + p.stderr
+        assert json.loads(p.stdout)["ok"] is True
         dst = target.rows()
         assert len(dst) == len(src)
         by_old = {m["payload"]["imported_from"]: m for m in dst}

@@ -57,7 +57,8 @@ def recreate_db(name):
 
 
 class Stack:
-    def __init__(self, name, **env):
+    def __init__(self, name, wait_ready=None, **env):
+        """wait_ready: instance names to wait for (default: every instance mem-gw reports in /health)."""
         self.name = name
         self.gw_db, self.m0_db = "gw_" + name, "m0_" + name
         recreate_db(self.gw_db)
@@ -91,6 +92,16 @@ class Stack:
                 time.sleep(0.2)
         else:
             raise RuntimeError("mem-gw did not start: " + open(self.log_path).read())
+        # instances become ready in the background (schema creation); wait for the ones the test needs
+        for _ in range(150):
+            st, h = self.call("GET", "/health", key=None)
+            inst = h.get("instances", {}) if isinstance(h, dict) else {}
+            names = wait_ready if wait_ready is not None else list(inst)
+            if inst and all(inst.get(n) for n in names):
+                break
+            time.sleep(0.2)
+        else:
+            raise RuntimeError("mem-gw instances not ready: %s\n%s" % (h, open(self.log_path).read()[-3000:]))
 
     # ------------------------------------------------------------------------------------------------ http helpers
     def call(self, method, path, body=None, key=ADMIN_KEY, headers=None):
