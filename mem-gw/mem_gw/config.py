@@ -60,6 +60,11 @@ RECONCILE_LOOKBACK_S = _int("GW_RECONCILE_LOOKBACK_S", 25 * 3600)
 #   prompt  the `prompt` (custom instructions) parameter of add()
 #   both    both of the above
 OBS_DATE_MODE = os.environ.get("GW_OBS_DATE_MODE", "prefix")
+# extra instructions for Mem0's extraction on system writes (/v1/ingest, infer=true), sent as add()'s `prompt`, which
+# fills the extraction prompt's "Custom Instructions" section (same slot as Mem0's server-level custom_instructions,
+# which a `prompt` would override). In prompt mode they follow the observation-date text. Empty = none.
+# M-281 (2026-11-26): keep the user's language; English wording (a Chinese-worded variant cost 1d recall, 0.667)
+EXTRACT_INSTRUCTIONS = os.environ.get("GW_EXTRACT_INSTRUCTIONS", "").strip()
 # search results: attach other active memories extracted from the same write (same outbox_id)
 SIBLINGS = os.environ.get("GW_SIBLINGS", "1") == "1"
 SIBLINGS_MAX = _int("GW_SIBLINGS_MAX", 3)

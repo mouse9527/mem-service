@@ -87,6 +87,14 @@ def obs_prompt(occ):
             "time above and write absolute dates into the memories." % (occ.strftime("%Y-%m-%d %H:%M"), wd))
 
 
+def extract_prompt(occ, mode):
+    """The Custom Instructions for an infer=true write: observation date (prompt / both mode) + GW_EXTRACT_INSTRUCTIONS."""
+    parts = [obs_prompt(occ)] if mode in ("prompt", "both") else []
+    if C.EXTRACT_INSTRUCTIONS:
+        parts.append(C.EXTRACT_INSTRUCTIONS)
+    return " ".join(parts) or None
+
+
 def m0_add(row, attempt, messages, infer, extra_meta=None, prompt=None):
     p = row["payload"]
     meta = base_meta(row, attempt, row["kind"])
@@ -124,7 +132,7 @@ def deliver(c, row):
             mode = C.OBS_DATE_MODE
             stamp = "[对话时间 %s] " % occ.astimezone(C.TZ8).strftime("%Y-%m-%d %H:%M") if mode in ("prefix", "both") else ""
             msgs = [{"role": m["role"], "content": stamp + m["content"]} for m in p["messages"]]
-            ids = m0_add(row, attempt, msgs, True, prompt=obs_prompt(occ) if mode in ("prompt", "both") else None)
+            ids = m0_add(row, attempt, msgs, True, prompt=extract_prompt(occ, mode))
             for mid in ids:
                 event(c, cons, subj, "extracted", mid, row["id"], "system:mem0", raw_ref=p.get("raw_ref"))
             if not ids:
