@@ -57,6 +57,11 @@ Without `GW_INSTANCES` there is one instance built from `M0_URL` / `M0_DB` / `GW
 - `/mcp`: only via mcp-router. `GW_BINDINGS` = `{"<LiteLLM user id>": {"consumer": "...", "subject": "...",
   "instance": "..."}}`; all three headers must match, the binding decides the instance (may be left out only when there
   is one instance). The tools have no consumer / subject / instance argument. NetworkPolicy admits only mcp-router.
+  Discovery (M-299): a verified caller the router sends **without** consumer / subject (its catch-all `/memory/mcp`
+  route for unbound callers) may `initialize` (instructions say memory is not enabled) / `ping` / `tools/list`;
+  `tools/call` returns `isError` with `code: not_enabled` before any instance, Mem0 or outbox is touched
+  (`mem_gw_mcp_unbound_total{method}`). Only one of the two scope headers -> 401; a pair that does not match the
+  binding -> 403.
 - `/v1/*`: `Authorization: Bearer <service key>`; `GW_SERVICE_KEYS` holds sha256 hashes, scopes
   (`ingest` / `tools` / `admin`), allowed `instances` (default all) and consumers / subjects. Requests name the
   `instance` (required when there are several).

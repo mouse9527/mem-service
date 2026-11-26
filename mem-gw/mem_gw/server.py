@@ -5,6 +5,8 @@
                                x-mcp-router-caller (verified LiteLLM user id) + x-mem-consumer + x-mem-subject, checked
                                against GW_BINDINGS; the binding names the instance. The tools have no consumer / subject
                                / instance argument.
+                               A verified caller without a scope (router discovery route, M-299) may initialize and list
+                               the tools; its tools/call gets isError "not enabled" and touches no instance or data.
   POST /v1/ingest              system writes (raw conversation), service key with scope `ingest`
   POST /v1/tools/<tool>        the same three tools over REST, service key with scope `tools`
   GET|POST /v1/admin/...       stats / outbox / redrive / reconcile / expire / export, service key with scope `admin`
@@ -36,6 +38,12 @@ INSTRUCTIONS = (
     "earlier, call memory_search. To remember something new call memory_add. When a stored fact changed or was wrong, "
     "do NOT add a contradicting memory: call memory_update with the id from memory_search (reason=changed if things "
     "changed, mistaken if it was wrong). Results under `pending` are writes that are stored but not indexed yet.")
+# initialize for a caller without a binding (M-299): it may see the tools, so say up front that it cannot use them
+INSTRUCTIONS_NOT_ENABLED = (
+    "Long-term memory is NOT enabled for this caller: the tools are listed but every call returns `not_enabled`. "
+    "Do not call them.")
+NOT_ENABLED = ("记忆服务未对当前身份开通，无法查询或写入记忆；请不要重试，需要开通请联系管理员。"
+               " (memory is not enabled for this caller)")
 
 TOOLS = [
     {"name": "memory_search",
@@ -106,11 +114,18 @@ def key_allows(k, inst, consumer=None, subject=None, scoped=True):
 
 
 def mcp_identity(headers):
+    """(caller, inst, consumer, subject) for a bound caller; (caller, None, None, None) for a verified caller the router
+    sent without a scope (M-299: every verified caller may discover the tools, only bound ones may call them).
+    The scope headers are all-or-nothing: one without the other, or a pair that does not match the binding, is refused."""
     caller = headers.get("x-mcp-router-caller") or ""
     consumer = headers.get("x-mem-consumer") or ""
     subject = headers.get("x-mem-subject") or ""
-    if not (caller and consumer and subject):
+    if not caller:
         raise HttpError(401, "missing router identity")
+    if not consumer and not subject:
+        return caller, None, None, None
+    if not (consumer and subject):
+        raise HttpError(401, "incomplete router identity")
     b = C.BINDINGS.get(caller)
     if not b or b.get("consumer") != consumer or b.get("subject") != subject:
         raise HttpError(403, "caller is not bound to this scope")
@@ -122,6 +137,10 @@ def mcp_identity(headers):
 
 
 # ---------------------------------------------------------------------------------------------------------------- MCP
+# metric label values for requests from unbound callers (anything else is counted as "other": bounded label set)
+MCP_METHODS = ("initialize", "ping", "tools/list", "tools/call", "resources/list", "prompts/list")
+
+
 def call_tool(inst, name, args, consumer, subject, writer, transport):
     METRICS.inc("mem_gw_tool_calls_total", tool=name, transport=transport, mem_instance=inst.name)
     args = dict(args or {})
@@ -148,11 +167,16 @@ def mcp_one(msg, ident):
     def err(code, text):
         return {"jsonrpc": "2.0", "id": mid, "error": {"code": code, "message": text}}
 
+    caller, inst, consumer, subject = ident
+    bound = inst is not None
+    if not bound:
+        METRICS.inc("mem_gw_mcp_unbound_total", method=method if method in MCP_METHODS else "other")
     if method == "initialize":
         want = (msg.get("params") or {}).get("protocolVersion")
         return ok({"protocolVersion": want if want in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0],
                    "capabilities": {"tools": {"listChanged": False}},
-                   "serverInfo": {"name": SERVER_NAME, "version": VERSION}, "instructions": INSTRUCTIONS})
+                   "serverInfo": {"name": SERVER_NAME, "version": VERSION},
+                   "instructions": INSTRUCTIONS if bound else INSTRUCTIONS_NOT_ENABLED})
     if method == "ping":
         return ok({})
     if method == "tools/list":
@@ -162,7 +186,12 @@ def mcp_one(msg, ident):
         name = p.get("name")
         if name not in {t["name"] for t in TOOLS}:
             return err(-32602, "unknown tool %s" % name)
-        caller, inst, consumer, subject = ident
+        if not bound:
+            # discovery only: nothing below this point (instance, Mem0, outbox, raw messages) is reached
+            log("mcp tools/call refused: caller %s is not bound (tool %s)" % (caller, name))
+            return ok({"content": [{"type": "text", "text": json.dumps({"error": NOT_ENABLED, "code": "not_enabled"},
+                                                                       ensure_ascii=False)}],
+                       "isError": True})
         try:
             res = call_tool(inst, name, p.get("arguments"), consumer, subject, writer=consumer, transport="mcp")
             is_err = isinstance(res, dict) and "error" in res and len(res) == 1

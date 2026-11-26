@@ -7,6 +7,7 @@ HELP = {
     "mem_gw_deliveries_total": ("counter", "outbox delivery attempts by kind and result"),
     "mem_gw_mem0_errors_total": ("counter", "retryable Mem0 failures by kind"),
     "mem_gw_tool_calls_total": ("counter", "tool calls by tool and transport"),
+    "mem_gw_mcp_unbound_total": ("counter", "MCP requests from verified but unbound callers by method (tools/call refused)"),
     "mem_gw_search_seconds_sum": ("counter", "total memory_search latency"),
     "mem_gw_search_seconds_count": ("counter", "memory_search calls"),
     "mem_gw_redrives_total": ("counter", "dead letters put back into the queue"),
