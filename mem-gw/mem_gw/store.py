@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
-"""Storage helpers: the mem_gw database, Mem0's HTTP API, read-only queries on Mem0's vector table."""
+"""Storage helpers, always for one instance (config.Instance): its mem-gw database, its Mem0 HTTP API, read-only
+queries on its Mem0 vector table."""
 import datetime as dt
 import json
 import time
@@ -18,8 +19,8 @@ def log(*a):
     print(time.strftime("%Y-%m-%d %H:%M:%S"), *a, flush=True)
 
 
-def conn(db=None):
-    return psycopg.connect(dbname=db or C.GW_DB, autocommit=True, row_factory=dict_row, connect_timeout=10, **C.PG)
+def conn(inst, db=None):
+    return psycopg.connect(dbname=db or inst.gw_db, autocommit=True, row_factory=dict_row, connect_timeout=10, **inst.pg)
 
 
 SCHEMA = """
@@ -52,16 +53,10 @@ CREATE INDEX IF NOT EXISTS memory_event_memory ON memory_event (memory_id);
 """
 
 
-def init_schema():
-    for _ in range(60):
-        try:
-            with conn() as c:
-                c.execute(SCHEMA)
-            return
-        except Exception as e:  # noqa
-            log("waiting for pg", repr(e)[:200])
-            time.sleep(5)
-    raise SystemExit("pg not reachable")
+def init_schema(inst):
+    """One attempt; raises when the instance's database is not reachable (the caller retries in the background)."""
+    with conn(inst) as c:
+        c.execute(SCHEMA)
 
 
 def event(c, consumer, subject, name, memory_id=None, outbox_id=None, actor=None, **detail):
@@ -94,16 +89,20 @@ class M0Error(Exception):
     """Mem0 (or the LLM behind it) failed in a way worth retrying: 5xx, 408, 429, timeout, connection error."""
 
 
+class InstanceDown(M0Error):
+    """The instance's own database is not reachable / not initialised yet; other instances are not affected."""
+
+
 class M0Rejected(Exception):
     """Mem0 refused the request (4xx): retrying will not help."""
 
 
-def m0(method, path, body=None, timeout=None):
+def m0(inst, method, path, body=None, timeout=None):
     h = {"Content-Type": "application/json"}
-    if C.M0_KEY:
-        h["X-API-Key"] = C.M0_KEY
+    if inst.m0_key:
+        h["X-API-Key"] = inst.m0_key
     data = json.dumps(body, ensure_ascii=False).encode() if body is not None else None
-    req = urllib.request.Request(C.M0_URL + path, data=data, method=method, headers=h)
+    req = urllib.request.Request(inst.m0_url + path, data=data, method=method, headers=h)
     try:
         with urllib.request.urlopen(req, timeout=timeout or C.M0_TIMEOUT) as r:
             b = r.read()
@@ -111,27 +110,27 @@ def m0(method, path, body=None, timeout=None):
     except urllib.error.HTTPError as e:
         b = e.read()[:500].decode(errors="replace")
         if e.code >= 500 or e.code in (408, 429):
-            METRICS.inc("mem_gw_mem0_errors_total", kind="http_%d" % e.code)
+            METRICS.inc("mem_gw_mem0_errors_total", kind="http_%d" % e.code, mem_instance=inst.name)
             raise M0Error("mem0 %d %s" % (e.code, b))
         return e.code, b
     except Exception as e:  # timeout, refused, reset
-        METRICS.inc("mem_gw_mem0_errors_total", kind="transport")
+        METRICS.inc("mem_gw_mem0_errors_total", kind="transport", mem_instance=inst.name)
         raise M0Error("mem0 %s" % repr(e)[:300])
 
 
 # ------------------------------------------------------------------------------------- Mem0 vector table (read only)
-def m0_rows(where, params, db=None):
+def m0_rows(inst, where, params):
     try:
-        with conn(db or C.M0_DB) as c:
-            return c.execute("SELECT id::text AS id, payload FROM %s WHERE %s" % (C.M0_TABLE, where), params).fetchall()
+        with conn(inst, inst.m0_db) as c:
+            return c.execute("SELECT id::text AS id, payload FROM %s WHERE %s" % (inst.m0_table, where), params).fetchall()
     except psycopg.errors.UndefinedTable:
         return []
 
 
-def m0_get(mid, db=None):
-    rows = m0_rows("id::text = %s", (mid,), db)
+def m0_get(inst, mid):
+    rows = m0_rows(inst, "id::text = %s", (mid,))
     return rows[0] if rows else None
 
 
-def rows_for_outbox(oid):
-    return m0_rows("payload->>'outbox_id' = %s", (str(oid),))
+def rows_for_outbox(inst, oid):
+    return m0_rows(inst, "payload->>'outbox_id' = %s", (str(oid),))

@@ -1,17 +1,19 @@
 # mem-service
 
-General-purpose long-term memory service: a pinned **Mem0** server plus **mem-gw**, an access layer in front of it.
-Scope is always *consumer* (the using application / agent, Mem0 `agent_id`) + *subject* (whose memory, Mem0 `user_id`);
-nothing here is specific to one assistant.
+General-purpose long-term memory service: pinned **Mem0** servers plus **mem-gw**, one access layer in front of them.
+Memory lives in physically separate **instances** (M-298): each has its own Mem0 server, its own PostgreSQL role and
+databases (Mem0 vectors, Mem0 app, mem-gw's raw messages / outbox / events) and its own workers in mem-gw. Inside an
+instance, scope is *consumer* (the using application / agent, Mem0 `agent_id`) + *subject* (whose memory, Mem0
+`user_id`); nothing here is specific to one assistant.
 
 Design and decisions: Multica M-281 (deployment plan), M-276 (verification), M-212 (selection); k8s#224.
 Cluster manifests live in `mouse9527/k8s` under `deployment/mem/`.
 
 ```
 agent ─LiteLLM /mcp─(signed JWT)─> ai/mcp-router ─(x-mcp-router-caller, x-mem-consumer, x-mem-subject)─> mem-gw /mcp
-system writer / admin ─service key─> mem-gw /v1/ingest, /v1/tools/*, /v1/admin/*
-mem-gw ─> mem0 server (ClusterIP, admin key) ─> PostgreSQL (pgvector) + LiteLLM (chat / embedding)
-mem-gw ─> PostgreSQL mem_gw (raw_message, outbox, memory_event)
+system writer / admin ─service key─> mem-gw /v1/ingest, /v1/tools/*, /v1/admin/*   (body / query: instance)
+mem-gw ─instance i─> mem0-i server (ClusterIP, admin key) ─> PostgreSQL mem0_i (pgvector) + LiteLLM (chat / embedding)
+mem-gw ─instance i─> PostgreSQL mem_gw_i (raw_message, outbox, memory_event)
 ```
 
 | dir | what |
@@ -45,18 +47,32 @@ transaction), delivered to Mem0 by workers, strictly in order per (consumer, sub
 **Same-write siblings** (`GW_SIBLINGS=1`): a hit carries up to 3 other active memories extracted from the same write
 (`related`), because Mem0 splits one multi-turn fact into several memories.
 
+**Instances** (`GW_INSTANCES`, see `config.py`): `{"<name>": {"m0_url", "m0_db", "m0_table", "gw_db", "pg_user",
+"secret_dir" (files `pg-password`, `mem0-admin-key`), "workers"}}`. Two instances may not share a database or a Mem0.
+Each instance starts on its own: schema creation is retried in the background while its database is away, it has its own
+worker pool, retries, dead letters and housekeeping, so a hanging Mem0 or a missing database stalls only that instance.
+Without `GW_INSTANCES` there is one instance built from `M0_URL` / `M0_DB` / `GW_DB` / `PG_USER` / ... (CronJobs use this).
+
 **Identity**
-- `/mcp`: only via mcp-router. `GW_BINDINGS` = `{"<LiteLLM user id>": {"consumer": "...", "subject": "..."}}`; all three
-  headers must match. The tools have no consumer / subject argument. NetworkPolicy admits only mcp-router to this port.
+- `/mcp`: only via mcp-router. `GW_BINDINGS` = `{"<LiteLLM user id>": {"consumer": "...", "subject": "...",
+  "instance": "..."}}`; all three headers must match, the binding decides the instance (may be left out only when there
+  is one instance). The tools have no consumer / subject / instance argument. NetworkPolicy admits only mcp-router.
 - `/v1/*`: `Authorization: Bearer <service key>`; `GW_SERVICE_KEYS` holds sha256 hashes, scopes
-  (`ingest` / `tools` / `admin`) and allowed consumers / subjects.
+  (`ingest` / `tools` / `admin`), allowed `instances` (default all) and consumers / subjects. Requests name the
+  `instance` (required when there are several).
 
-**Ops**: `/livez` (process), `/health` (PG), `/metrics` (Prometheus: outbox by status, oldest pending age, dead that
-will not be re-driven, conflicts, deliveries, Mem0 errors). SIGTERM: stop claiming, finish in-flight, release leases.
+**Ops**: `/livez` (process), `/health` (process + per-instance readiness; never fails because of one instance),
+`/metrics` (Prometheus, label `mem_instance`: `mem_gw_instance_up`, outbox by status, oldest pending age, dead that
+will not be re-driven, conflicts, deliveries, Mem0 errors; `mem_gw_up` = every instance answered). SIGTERM: stop
+claiming, finish in-flight, release leases.
 
-**Export / import** (`python -m mem_gw export --out DIR [--consumer C --subject S]`, `import --src DIR`): reads Mem0's
-vector table directly (its API caps at 1000 rows) plus `raw_message`, `memory_event`, `outbox`; JSONL + manifest with
-sha256. Import uses infer=false and keeps all metadata; supersedes / superseded_by are remapped.
+**Export / import / verify** (`python -m mem_gw export --instance I --out DIR [--consumer C --subject S]`,
+`import --instance I --src DIR`, `verify --instance I --src DIR`): export reads Mem0's vector table directly (its API
+caps at 1000 rows) plus `raw_message`, `memory_event`, `outbox`; JSONL + manifest with sha256. Import (into an instance
+that has none of the rows yet) uses infer=false and keeps all metadata, remaps supersedes / superseded_by, restores
+`raw_message` with the same ids (raw_ref stays valid) and `memory_event` with remapped memory ids. Verify compares every
+memory field, the supersedes chain, raw messages and events, and reports rows that are not from the export; exit 1 on
+any difference.
 
 ## Images
 

@@ -14,7 +14,8 @@ HELP = {
     "mem_gw_outbox_oldest_pending_seconds": ("gauge", "age of the oldest pending outbox row"),
     "mem_gw_dead_unrecoverable": ("gauge", "dead rows that will not be re-driven any more (needs a human)"),
     "mem_gw_conflicts": ("gauge", "outbox rows stopped because the target memory changed meanwhile"),
-    "mem_gw_up": ("gauge", "1 when the mem_gw database answered this scrape"),
+    "mem_gw_instance_up": ("gauge", "1 when the instance's mem-gw database answered this scrape (label mem_instance)"),
+    "mem_gw_up": ("gauge", "1 when every instance's mem-gw database answered this scrape"),
 }
 
 
