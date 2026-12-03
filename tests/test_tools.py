@@ -147,6 +147,29 @@ def test_at_query_before_the_sweep_ran(stack):
     assert r["id"] not in _at_ids(stack, q, "2025-08-10T16:00:00Z")
 
 
+def test_at_query_update_after_expiry_before_the_sweep(stack):
+    """Expired at 00:00, updated at 00:05 before the sweep reached it: valid_to is 00:05, but at 00:03 it was already
+    invalid. `at` must honour both ends (review of M-515)."""
+    q = "到期后才改口的标记丙"
+    r = stack.tool("memory_add", text=q, expires_on="2025-09-10", occurred_at="2025-09-10T10:00:00+08:00")
+    r2 = stack.tool("memory_update", id=r["id"], new_text="改口后的新说法丁", reason="changed",
+                    occurred_at="2025-09-11T00:05:00+08:00")
+    assert r2["state"] == "done", r2
+    pl = [m for m in stack.memories() if m["id"] == r["id"]][0]["payload"]
+    assert pl["status"] == "superseded" and pl["valid_to"] == "2025-09-11T00:05:00+08:00"
+    assert r["id"] in _at_ids(stack, q, "2025-09-10T23:59:59+08:00")
+    assert r["id"] not in _at_ids(stack, q, "2025-09-11T00:00:00+08:00")
+    assert r["id"] not in _at_ids(stack, q, "2025-09-11T00:03:00+08:00")
+    assert r["id"] not in _at_ids(stack, q, "2025-09-10T16:03:00Z")
+    # and the ordinary case still holds: updated before expiry -> valid_to (the update) is the end
+    q2 = "到期前就改口的标记戊"
+    r3 = stack.tool("memory_add", text=q2, expires_on="2025-10-20", occurred_at="2025-10-01T10:00:00+08:00")
+    assert stack.tool("memory_update", id=r3["id"], new_text="提前改口的新说法己", reason="changed",
+                      occurred_at="2025-10-05T10:00:00+08:00")["state"] == "done"
+    assert r3["id"] in _at_ids(stack, q2, "2025-10-05T09:59:59+08:00")
+    assert r3["id"] not in _at_ids(stack, q2, "2025-10-05T10:00:00+08:00")
+
+
 def test_reconcile_removes_duplicate_attempts(stack):
     r = stack.tool("memory_add", text="重复落地测试")
     row = [m for m in stack.memories() if m["id"] == r["id"]][0]

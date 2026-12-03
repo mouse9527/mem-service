@@ -452,10 +452,15 @@ def pending_writes(inst, consumer, subject):
 
 
 def _valid_at(m, t):
-    """Was this search hit valid at epoch t? superseded / retracted: before valid_to; active: before its expiry end
-    (the sweep runs every GW_HOUSEKEEPING_EVERY_S, so an expired memory can still be active for a while)."""
-    if m["status"] != "active":
-        return bool(m.get("valid_to")) and parse_ts(m["valid_to"]).timestamp() > t
+    """Was this search hit valid at epoch t? It must be before BOTH ends it may have: valid_to (set when it was
+    superseded / retracted / swept) and its expiry end. A memory can expire at 00:00 and be updated at 00:05 before
+    the sweep (runs every GW_HOUSEKEEPING_EVERY_S) reached it; valid_to is then 00:05 but it was already invalid at
+    00:03. A non-active hit without valid_to is never valid."""
+    if m.get("valid_to"):
+        if parse_ts(m["valid_to"]).timestamp() <= t:
+            return False
+    elif m["status"] != "active":
+        return False
     return not m.get("expires_on") or expiry_end(m["expires_on"]).timestamp() > t
 
 
