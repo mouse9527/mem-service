@@ -108,6 +108,77 @@ def test_rollback_stops_when_a_fixed_row_changed_since():
 
 
 def test_scripts_do_not_select_memory_text():
-    for path in (FIX, ROLLBACK):
+    for path in (FIX, ROLLBACK):  # the delete script compares a prefix only (left(...) = prefix), never selects text
         sql = "\n".join(l for l in open(path, encoding="utf-8").read().splitlines() if not l.lstrip().startswith("--"))
         assert "'data'" not in sql and "->> 'data'" not in sql and json.dumps("data") not in sql
+
+
+# ------------------------------------------------------------------------- B (Owner 2026-12-04): delete the 2 markers
+DELETE = os.path.join(ROOT, "ops", "m515-delete-markers.sql")
+RESTORE = os.path.join(ROOT, "ops", "m515-restore-markers.sql")
+
+
+def _marker(text, user, status="superseded", reason="expired"):
+    pl = _payload(*OLD, status=status)
+    pl.update(data=text, user_id=user, agent_id=user, status_reason=reason)
+    return pl
+
+
+def _rows(name):
+    with psycopg.connect(dbname=name, autocommit=True, **PG) as c:
+        rows = {str(r[0]): r[1] for r in c.execute("SELECT id, payload FROM memories_1024").fetchall()}
+        backup = c.execute("SELECT to_regclass('m515_deleted_markers_backup') IS NOT NULL").fetchone()[0]
+    return rows, backup
+
+
+def test_delete_removes_only_the_approved_marker_and_restore_puts_it_back():
+    before = {M1: _marker("M465-ACC-12031532-M 验收标记", "mouse"), M2: _marker("另一条到期记忆", "mouse"),
+              OTHER: _marker("M465-ACC-12031532-M 同前缀但不在名单", "mouse")}
+    _db("mem0_mouse", before)
+    rc, out = _psql("mem0_mouse", DELETE)
+    assert rc == 0, out
+    rows, backup = _rows("mem0_mouse")
+    assert M1 not in rows and rows[M2] == before[M2] and rows[OTHER] == before[OTHER] and backup
+    assert "验收标记" not in out  # the marker text is never printed
+    rc, out = _psql("mem0_mouse", DELETE)  # second run: backup table exists -> stops
+    assert rc != 0 and "already exists" in out, out
+    rc, out = _psql("mem0_mouse", RESTORE)
+    assert rc == 0, out
+    assert _rows("mem0_mouse")[0] == before
+    rc, out = _psql("mem0_mouse", RESTORE)  # already there -> stops, nothing doubled
+    assert rc != 0 and "already present" in out, out
+    assert _rows("mem0_mouse")[0] == before
+
+
+def test_delete_stops_when_the_marker_does_not_match():
+    cases = [_marker("别的内容开头", "mouse"),                                  # prefix
+             _marker("M465-ACC-12031532-M x", "sakura"),                       # scope
+             _marker("M465-ACC-12031532-M x", "mouse", status="active"),       # status
+             _marker("M465-ACC-12031532-M x", "mouse", reason="changed")]      # reason
+    for pl in cases:
+        _db("mem0_mouse", {M1: pl})
+        rc, out = _psql("mem0_mouse", DELETE)
+        assert rc != 0 and "nothing deleted" in out, out
+        rows, backup = _rows("mem0_mouse")
+        assert rows == {M1: pl} and not backup
+
+
+def test_delete_stops_on_a_database_without_approved_markers():
+    _db("mem0_dafeiyu", {M1: _marker("M465-ACC-12031532-M x", "mouse")})
+    rc, out = _psql("mem0_dafeiyu", DELETE)
+    assert rc != 0 and "no approved marker" in out, out
+    assert M1 in _rows("mem0_dafeiyu")[0]
+
+
+def test_delete_on_sakura_removes_only_its_marker():
+    keep = _marker("M465-ACC-12031532-M x", "mouse")  # the mouse marker's id, but approved only for mem0_mouse
+    _db("mem0_sakura", {S1: _marker("M465-ACC-12031532-S 验收标记", "sakura"), M1: keep})
+    rc, out = _psql("mem0_sakura", DELETE)
+    assert rc == 0, out
+    assert _rows("mem0_sakura")[0] == {M1: keep}
+
+
+def test_restore_stops_without_backup():
+    _db("mem0_mouse", {M2: _marker("另一条", "mouse")})
+    rc, out = _psql("mem0_mouse", RESTORE)
+    assert rc != 0 and "no m515_deleted_markers_backup" in out, out
