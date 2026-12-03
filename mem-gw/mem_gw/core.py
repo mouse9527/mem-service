@@ -338,6 +338,13 @@ def reconcile(inst):
     return {"duplicate_groups": groups, "deleted": deleted, "checked": len(ids)}
 
 
+def expiry_end(expires_on):
+    """expires_on (YYYY-MM-DD, Asia/Shanghai) means "valid through that day": the memory stops being valid at the next
+    day's 00:00 +08:00. This is the valid_to the expiry sweep writes and what `at` / default searches compare against."""
+    d = dt.date.fromisoformat(str(expires_on)[:10]) + dt.timedelta(days=1)
+    return dt.datetime.combine(d, dt.time(), tzinfo=C.TZ8)
+
+
 def expire_sweep(inst):
     today = now().date().isoformat()
     rows = m0_rows(inst, "payload->>'status' = 'active' AND payload ? 'expiration_date' AND payload->>'expiration_date' < %s",
@@ -345,7 +352,10 @@ def expire_sweep(inst):
     n = 0
     with conn(inst) as c:
         for r in rows:
-            d = dt.datetime.fromisoformat(r["payload"]["expiration_date"][:10]).replace(tzinfo=C.TZ8)
+            d = expiry_end(r["payload"]["expiration_date"])
+            vf = r["payload"].get("valid_from")
+            if vf:  # written with an expires_on already in the past: never let valid_to fall before valid_from
+                d = max(d, parse_ts(vf))
             m0_set_meta(inst, r["id"], {"status": "superseded", "valid_to": iso(d), "valid_to_ts": int(d.timestamp()),
                                   "status_reason": "expired", "status_changed_by": "system:expiry",
                                   "status_changed_at": iso(now())})
@@ -441,6 +451,19 @@ def pending_writes(inst, consumer, subject):
     return out
 
 
+def _valid_at(m, t):
+    """Was this search hit valid at epoch t? It must be before BOTH ends it may have: valid_to (set when it was
+    superseded / retracted / swept) and its expiry end. A memory can expire at 00:00 and be updated at 00:05 before
+    the sweep (runs every GW_HOUSEKEEPING_EVERY_S) reached it; valid_to is then 00:05 but it was already invalid at
+    00:03. A non-active hit without valid_to is never valid."""
+    if m.get("valid_to"):
+        if parse_ts(m["valid_to"]).timestamp() <= t:
+            return False
+    elif m["status"] != "active":
+        return False
+    return not m.get("expires_on") or expiry_end(m["expires_on"]).timestamp() > t
+
+
 def tool_search(inst, consumer, subject, query, top_k=5, include_history=False, at=None):
     require_ready(inst)
     t0 = time.time()
@@ -469,8 +492,10 @@ def tool_search(inst, consumer, subject, query, top_k=5, include_history=False, 
     res = r.get("results", []) if isinstance(r, dict) else (r or [])
     out = [fmt_memory(x) for x in res]
     if at:
-        out = [m for m in out if m["status"] == "active" or
-               (m.get("valid_to") and parse_ts(m["valid_to"]).timestamp() > t)][:top_k]
+        out = [m for m in out if _valid_at(m, t)][:top_k]
+    elif not include_history:  # an expired memory the sweep has not reached yet (Mem0 itself hides it by UTC date)
+        t_now = now().timestamp()
+        out = [m for m in out if _valid_at(m, t_now)]
     if C.SIBLINGS and out:
         _siblings(inst, consumer, subject, out)
     for m in out:
