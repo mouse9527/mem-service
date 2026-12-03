@@ -105,6 +105,46 @@ def test_expiry_sweep(stack):
     assert st == 200 and res["expired"] >= 1
     row = [m for m in stack.memories() if m["id"] == r["id"]][0]
     assert row["payload"]["status"] == "superseded" and row["payload"]["status_reason"] == "expired"
+    # written with an expires_on already in the past: valid_to is clamped, never before valid_from (M-515)
+    assert row["payload"]["valid_to_ts"] >= row["payload"]["valid_from_ts"]
+    assert row["payload"]["valid_to"] == row["payload"]["valid_from"]
+
+
+def _at_ids(stack, query, at):
+    return {m["id"] for m in stack.tool("memory_search", query=query, at=at, top_k=50)["results"]}
+
+
+def test_expiry_is_valid_through_the_whole_day(stack):
+    """M-515: expires_on=D means valid through D (Asia/Shanghai); the sweep writes valid_to = D+1 00:00 +08:00."""
+    q = "当天写入当天到期标记甲"
+    r = stack.tool("memory_add", text=q, expires_on="2025-07-10", occurred_at="2025-07-10T15:32:00+08:00")
+    st, res = stack.call("POST", "/v1/admin/expire", {})
+    assert st == 200 and res["expired"] >= 1
+    pl = [m for m in stack.memories() if m["id"] == r["id"]][0]["payload"]
+    assert pl["status"] == "superseded" and pl["status_reason"] == "expired"
+    assert pl["valid_to"] == "2025-07-11T00:00:00+08:00"
+    assert pl["valid_to_ts"] == int(dt.datetime(2025, 7, 11, tzinfo=dt.timezone(dt.timedelta(hours=8))).timestamp())
+    assert pl["valid_to_ts"] > pl["valid_from_ts"]
+    # `at` on the expiry day itself still finds it; from the next day's 00:00 (+08:00) on it does not
+    assert r["id"] in _at_ids(stack, q, "2025-07-10T15:40:00+08:00")
+    assert r["id"] in _at_ids(stack, q, "2025-07-10T23:59:59+08:00")
+    assert r["id"] not in _at_ids(stack, q, "2025-07-11T00:00:00+08:00")
+    # the same instants given in UTC (another time zone) give the same answers
+    assert r["id"] in _at_ids(stack, q, "2025-07-10T15:59:59Z")
+    assert r["id"] not in _at_ids(stack, q, "2025-07-10T16:00:00Z")
+    # before it was written it is not found either
+    assert r["id"] not in _at_ids(stack, q, "2025-07-10T15:00:00+08:00")
+
+
+def test_at_query_before_the_sweep_ran(stack):
+    """An expired memory the sweep has not reached yet (still `active`) is judged by its expires_on, not as valid."""
+    q = "还没被清扫的到期标记乙"
+    r = stack.tool("memory_add", text=q, expires_on="2025-08-10", occurred_at="2025-08-10T10:00:00+08:00")
+    pl = [m for m in stack.memories() if m["id"] == r["id"]][0]["payload"]
+    assert pl["status"] == "active"  # housekeeping runs every 3600 s in the tests; nothing swept it
+    assert r["id"] in _at_ids(stack, q, "2025-08-10T23:59:59+08:00")
+    assert r["id"] not in _at_ids(stack, q, "2025-08-11T00:00:00+08:00")
+    assert r["id"] not in _at_ids(stack, q, "2025-08-10T16:00:00Z")
 
 
 def test_reconcile_removes_duplicate_attempts(stack):
