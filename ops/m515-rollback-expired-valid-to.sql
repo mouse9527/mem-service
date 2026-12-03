@@ -6,10 +6,15 @@
 --
 -- Restores the old valid_to / valid_to_ts from m515_valid_to_backup, but only for rows that still carry the values the
 -- fix wrote (2026-12-04T00:00:00+08:00 / 1796313600). If any backed-up row was changed since, it stops and rolls back
--- (nothing restored) so a later legitimate change is never overwritten. The backup table is kept; drop it separately
--- once the Owner has accepted the outcome:  DROP TABLE m515_valid_to_backup;
+-- (nothing restored) so a later legitimate change is never overwritten. The rows are locked before the check, and
+-- the UPDATE repeats the expected values and must change exactly the backed-up number of rows.
+-- The backup table is kept; drop it separately once the Owner has accepted the outcome:
+--   DROP TABLE m515_valid_to_backup;
 
 BEGIN;
+
+-- lock the backed-up rows before checking them, so nothing changes them between the check and the update
+SELECT m.id FROM memories_1024 m JOIN m515_valid_to_backup b ON b.id = m.id ORDER BY m.id FOR UPDATE OF m;
 
 DO $$
 DECLARE n_backup int; n_still int;
@@ -22,10 +27,21 @@ BEGIN
   END IF;
 END $$;
 
-UPDATE memories_1024 m
-SET payload = m.payload || jsonb_build_object('valid_to', b.valid_to, 'valid_to_ts', b.valid_to_ts)
-FROM m515_valid_to_backup b
-WHERE m.id = b.id;
+DO $$
+DECLARE n_updated int; n_backup int;
+BEGIN
+  SELECT count(*) INTO n_backup FROM m515_valid_to_backup;
+  UPDATE memories_1024 m
+  SET payload = m.payload || jsonb_build_object('valid_to', b.valid_to, 'valid_to_ts', b.valid_to_ts)
+  FROM m515_valid_to_backup b
+  WHERE m.id = b.id
+    AND m.payload ->> 'valid_to' = '2026-12-04T00:00:00+08:00'
+    AND (m.payload ->> 'valid_to_ts')::bigint = 1796313600;
+  GET DIAGNOSTICS n_updated = ROW_COUNT;
+  IF n_updated <> n_backup THEN
+    RAISE EXCEPTION 'M-515 rollback: UPDATE changed % rows, % backed up; nothing restored', n_updated, n_backup;
+  END IF;
+END $$;
 
 SELECT m.id, m.payload ->> 'valid_to' AS valid_to, m.payload ->> 'valid_to_ts' AS valid_to_ts
 FROM memories_1024 m JOIN m515_valid_to_backup b ON m.id = b.id ORDER BY m.id;

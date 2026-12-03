@@ -15,7 +15,10 @@
 --   - any approved row is missing, is not status=superseded / status_reason=expired, or its valid_to / valid_to_ts
 --     differ from the approved old values (changed since approval);
 --   - m515_valid_to_backup already exists (second run);
+--   - the UPDATE (which repeats the old-value conditions) does not change exactly the approved number of rows;
 --   - after the update, the rows do not carry exactly the new values.
+-- The approved rows are locked (SELECT ... FOR UPDATE) before they are checked, so no other transaction can change
+-- them between the check and the update; Mem0 writes to these rows wait until this transaction ends (milliseconds).
 -- Backup: table m515_valid_to_backup in the same database (id, old valid_to, old valid_to_ts).
 --
 -- Rollback: see m515-rollback-expired-valid-to.sql (restores only rows that still carry the new values).
@@ -32,6 +35,9 @@ INSERT INTO approved VALUES
     ('mem0_sakura', 'cd1c64bc-b382-4b18-bfe2-a30b0d970d3b', '2026-12-03T00:00:00+08:00', 1796227200,
                                                             '2026-12-04T00:00:00+08:00', 1796313600);
 DELETE FROM approved WHERE db <> current_database();
+
+-- lock the target rows for the rest of the transaction before reading their values
+SELECT m.id FROM memories_1024 m JOIN approved a ON a.id = m.id ORDER BY m.id FOR UPDATE OF m;
 
 CREATE TABLE m515_valid_to_backup AS
 SELECT m.id,
@@ -60,10 +66,23 @@ BEGIN
   RAISE NOTICE 'M-515: % rows match the approved old values', n_match;
 END $$;
 
-UPDATE memories_1024 m
-SET payload = m.payload || jsonb_build_object('valid_to', a.new_valid_to, 'valid_to_ts', a.new_ts)
-FROM approved a, m515_valid_to_backup b
-WHERE m.id = a.id AND m.id = b.id;
+DO $$
+DECLARE n_updated int; n_approved int;
+BEGIN
+  SELECT count(*) INTO n_approved FROM approved;
+  UPDATE memories_1024 m
+  SET payload = m.payload || jsonb_build_object('valid_to', a.new_valid_to, 'valid_to_ts', a.new_ts)
+  FROM approved a, m515_valid_to_backup b
+  WHERE m.id = a.id AND m.id = b.id
+    AND m.payload ->> 'status' = 'superseded'
+    AND m.payload ->> 'status_reason' = 'expired'
+    AND m.payload ->> 'valid_to' = a.old_valid_to
+    AND (m.payload ->> 'valid_to_ts')::bigint = a.old_ts;
+  GET DIAGNOSTICS n_updated = ROW_COUNT;
+  IF n_updated <> n_approved THEN
+    RAISE EXCEPTION 'M-515: UPDATE changed % rows, % approved; rolled back', n_updated, n_approved;
+  END IF;
+END $$;
 
 DO $$
 DECLARE n_ok int; n_approved int;
