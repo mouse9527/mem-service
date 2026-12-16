@@ -1,13 +1,10 @@
 # mem-service
 
 General-purpose long-term memory service: pinned **Mem0** servers plus **mem-gw**, one access layer in front of them.
-Memory lives in physically separate **instances** (M-298): each has its own Mem0 server, its own PostgreSQL role and
+Memory lives in physically separate **instances**: each has its own Mem0 server, its own PostgreSQL role and
 databases (Mem0 vectors, Mem0 app, mem-gw's raw messages / outbox / events) and its own workers in mem-gw. Inside an
 instance, scope is *consumer* (the using application / agent, Mem0 `agent_id`) + *subject* (whose memory, Mem0
 `user_id`); nothing here is specific to one assistant.
-
-Design and decisions: Multica M-281 (deployment plan), M-276 (verification), M-212 (selection); k8s#224.
-Cluster manifests live in `mouse9527/k8s` under `deployment/mem/`.
 
 ```
 agent ─LiteLLM /mcp─(signed JWT)─> ai/mcp-router ─(x-mcp-router-caller, x-mem-consumer, x-mem-subject)─> mem-gw /mcp
@@ -57,7 +54,7 @@ Without `GW_INSTANCES` there is one instance built from `M0_URL` / `M0_DB` / `GW
 - `/mcp`: only via mcp-router. `GW_BINDINGS` = `{"<LiteLLM user id>": {"consumer": "...", "subject": "...",
   "instance": "..."}}`; all three headers must match, the binding decides the instance (may be left out only when there
   is one instance). The tools have no consumer / subject / instance argument. NetworkPolicy admits only mcp-router.
-  Discovery (M-299): a verified caller the router sends **without** consumer / subject (its catch-all `/memory/mcp`
+  Discovery: a verified caller the router sends **without** consumer / subject (its catch-all `/memory/mcp`
   route for unbound callers) may `initialize` (instructions say memory is not enabled) / `ping` / `tools/list`;
   `tools/call` returns `isError` with `code: not_enabled` before any instance, Mem0 or outbox is touched
   (`mem_gw_mcp_unbound_total{method}`). Only one of the two scope headers -> 401; a pair that does not match the
